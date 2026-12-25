@@ -208,8 +208,10 @@ impl PlaybackState {
 
 /// High-level player status (state machine position).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Default)]
 pub enum PlayerStatus {
     /// Engine constructed but no file loaded.
+    #[default]
     Idle,
     /// File loaded and playing.
     Playing,
@@ -221,6 +223,3 @@ pub enum PlayerStatus {
     Stopped,
 }
 
-impl Default for PlayerStatus {
-    fn default() -> Self { PlayerStatus::Idle }
-}

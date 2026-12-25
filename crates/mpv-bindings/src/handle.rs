@@ -129,6 +129,12 @@ impl MpvHandle {
     }
 
     /// Get a property as string. (Most useful for metadata.)
+    ///
+    /// libmpv hands us bytes; container metadata is *supposed* to be UTF-8
+    /// but broken encodings are common in the wild. Decoding is therefore
+    /// lossy: undecodable bytes become U+FFFD instead of failing the whole
+    /// call (which would silently discard the title/path entirely). Callers
+    /// that care can detect U+FFFD and fall back to another value.
     pub fn get_property_string(&self, name: &str) -> MpvResult<Option<String>> {
         let c_name = CString::new(name)?;
         // Safety: mpv_get_property_string returns a malloc'd string or NULL.
@@ -137,7 +143,7 @@ impl MpvHandle {
             return Ok(None);
         }
         // Safety: the returned CStr is valid until we free it.
-        let s = unsafe { CStr::from_ptr(raw) }.to_str()?.to_owned();
+        let s = unsafe { CStr::from_ptr(raw) }.to_string_lossy().into_owned();
         unsafe { sys::mpv_free(raw as *mut c_void) };
         Ok(Some(s))
     }

@@ -70,14 +70,13 @@ fn main() -> Result<()> {
         .init();
 
     // X11 today. Wayland waits on the libmpv render-context API.
-    if std::env::var("WAYLAND_DISPLAY").is_ok() && std::env::var("DISPLAY").is_ok() {
-        if std::env::var("FERRET_FORCE_WAYLAND").is_err() {
+    if std::env::var("WAYLAND_DISPLAY").is_ok() && std::env::var("DISPLAY").is_ok()
+        && std::env::var("FERRET_FORCE_WAYLAND").is_err() {
             // SAFETY: `set_var` is unsafe as of Rust 2024 due to getenv races.
             // We run before spawning any thread, so no concurrent reader exists.
             unsafe { std::env::set_var("WAYLAND_DISPLAY", ""); }
             info!("Wayland detected; locking to X11 (set FERRET_FORCE_WAYLAND=1 to override)");
         }
-    }
 
     let args: Vec<String> = std::env::args().collect();
     // Early-exit flags. Checked before anything graphical so `ferret --version`
@@ -384,7 +383,7 @@ impl FerretApp {
         // in the window — the libmpv video window underneath shows through
         // unconditionally (no compositor / alpha-mode / visual involved).
         // This is the structural fix for the recurring "no video output"
-        // class of bugs: the overlay can no longer blanket the video with a
+        // class of bugs: the overlay cannot blanket the video with a
         // possibly-opaque surface.
         let painted = overlay.painted_rects.clone();
         let overlay_window = self.windows.overlay.clone();
@@ -486,6 +485,26 @@ impl FerretApp {
         // egui (handled above).
         if key_event.state != ElementState::Pressed {
             return;
+        }
+
+        // Delete asks in the overlay before anything is removed.
+        if matches!(key_event.logical_key, Key::Named(NamedKey::Delete)) {
+            if let Some(overlay) = self.overlay.as_mut() {
+                overlay.app.request_delete_current();
+            }
+            self.request_redraw_overlay();
+            return;
+        }
+        if self.keyboard_modifiers.control_key() {
+            if let Some(cmd) = keymap::ctrl_key_to_cmd(&key_event.logical_key) {
+                if let Some(engine) = self.engine.as_ref() {
+                    let _ = engine.send(cmd);
+                }
+                if let Some(overlay) = self.overlay.as_mut() {
+                    overlay.app.note_user_activity();
+                }
+                return;
+            }
         }
 
         // `q` and `f` are window-level concerns; they never reach the engine.
@@ -764,6 +783,34 @@ impl ApplicationHandler for FerretApp {
                     self.render_overlay(event_loop);
                     self.request_redraw_overlay();
                 }
+                WindowEvent::MouseWheel { delta, .. } => {
+                    // Wheel over the bars and panels goes to egui: the speed
+                    // slider steps with it and long lists scroll.
+                    let (unit, d) = match delta {
+                        winit::event::MouseScrollDelta::LineDelta(x, y) => {
+                            (egui::MouseWheelUnit::Line, egui::vec2(x, y))
+                        }
+                        winit::event::MouseScrollDelta::PixelDelta(p) => {
+                            (egui::MouseWheelUnit::Point, egui::vec2(p.x as f32, p.y as f32))
+                        }
+                    };
+                    let mods = self.keyboard_modifiers;
+                    if let Some(overlay) = self.overlay.as_mut() {
+                        overlay.app.push_event(egui::Event::MouseWheel {
+                            unit,
+                            delta: d,
+                            modifiers: egui::Modifiers {
+                                alt: mods.alt_key(),
+                                ctrl: mods.control_key(),
+                                shift: mods.shift_key(),
+                                mac_cmd: false,
+                                command: mods.control_key(),
+                            },
+                        });
+                        overlay.app.note_user_activity();
+                    }
+                    self.request_redraw_overlay();
+                }
                 WindowEvent::KeyboardInput { event: key_event, .. } => {
                     self.handle_keyboard(event_loop, &key_event);
                     self.request_redraw_overlay();
@@ -971,14 +1018,13 @@ fn extract_x11_xid(window: &Arc<winit::window::Window>) -> Result<u64> {
 // X11 bounding shape (XShape)
 // ---------------------------------------------------------------------------
 //
-// The overlay window used to cover the video window with a full-screen
-// wgpu surface and relied on *transparency* (ARGB visual + compositor +
-// surface alpha mode) for the video to show through. That chain broke in
-// the field over and over — wgpu's `CompositeAlphaMode::Auto` only ever
-// resolves to Opaque/Inherit (never a transparent mode), some drivers
-// write opaque alpha, some setups run without a compositor — and each
-// break produced the same user-visible bug: "app has no video output"
-// while the UI kept working.
+// A full-screen wgpu surface over the video window cannot rely on
+// *transparency* (ARGB visual + compositor + surface alpha mode) for the
+// video to show through. That chain breaks in the field: wgpu's
+// `CompositeAlphaMode::Auto` only resolves to Opaque/Inherit (never a
+// transparent mode), some drivers write opaque alpha, some setups run
+// without a compositor, and each break gives the same user-visible bug:
+// "app has no video output" while the UI keeps working.
 //
 // The bounding shape removes the dependency on that entire chain. Every
 // frame, egui's actually-painted rects (see `renderer::painted_pixel_rects`)
@@ -1158,9 +1204,8 @@ fn set_x11_window_background(window: &Arc<winit::window::Window>, pixel: u64) {
             raw_window_handle::RawWindowHandle::Xcb(_),
             raw_window_handle::RawDisplayHandle::Xcb(_),
         ) => {
-            // XCB path: would need xcb_change_window_attributes. For now,
-            // only the Xlib path is implemented — winit on X11 uses Xlib
-            // by default, so this covers the common case.
+            // The XCB path would need xcb_change_window_attributes; only the
+            // Xlib path is implemented, which is what winit uses on X11.
             warn!("XCB backend detected; X11 background pixel not set (Xlib path only)");
         }
         _ => {
@@ -1255,10 +1300,10 @@ fn set_x11_overlay_hints(
 
                 // 1. Set _NET_WM_WINDOW_TYPE = DIALOG on the overlay.
                 let atom_window_type =
-                    XInternAtom(display, b"_NET_WM_WINDOW_TYPE\0".as_ptr() as *const _, 0);
+                    XInternAtom(display, c"_NET_WM_WINDOW_TYPE".as_ptr(), 0);
                 let atom_dialog =
-                    XInternAtom(display, b"_NET_WM_WINDOW_TYPE_DIALOG\0".as_ptr() as *const _, 0);
-                let xa_atom = XInternAtom(display, b"ATOM\0".as_ptr() as *const _, 0);
+                    XInternAtom(display, c"_NET_WM_WINDOW_TYPE_DIALOG".as_ptr(), 0);
+                let xa_atom = XInternAtom(display, c"ATOM".as_ptr(), 0);
 
                 XChangeProperty(
                     display,
@@ -1273,9 +1318,9 @@ fn set_x11_overlay_hints(
 
                 // 2. Set _NET_WM_STATE = _NET_WM_STATE_SKIP_TASKBAR.
                 let atom_wm_state =
-                    XInternAtom(display, b"_NET_WM_STATE\0".as_ptr() as *const _, 0);
+                    XInternAtom(display, c"_NET_WM_STATE".as_ptr(), 0);
                 let atom_skip_taskbar =
-                    XInternAtom(display, b"_NET_WM_STATE_SKIP_TASKBAR\0".as_ptr() as *const _, 0);
+                    XInternAtom(display, c"_NET_WM_STATE_SKIP_TASKBAR".as_ptr(), 0);
                 XChangeProperty(
                     display,
                     overlay_xid,

@@ -65,10 +65,10 @@ pub fn key_to_cmd(key: &Key, state: &PlaybackState) -> Option<Cmd> {
         Cmd::SetLoopMode(state.loop_mode.cycle())
     }
     fn speed_down(state: &PlaybackState) -> Cmd {
-        Cmd::SetSpeed((state.speed - 0.25_f32).max(0.25))
+        Cmd::SetSpeed(player_core::cmd::speed_step(state.speed, false))
     }
     fn speed_up(state: &PlaybackState) -> Cmd {
-        Cmd::SetSpeed((state.speed + 0.25_f32).min(4.0))
+        Cmd::SetSpeed(player_core::cmd::speed_step(state.speed, true))
     }
     fn next_track(_: &PlaybackState) -> Cmd { Cmd::PlaylistNext }
     fn prev_track(_: &PlaybackState) -> Cmd { Cmd::PlaylistPrev }
@@ -106,4 +106,20 @@ pub fn key_to_cmd(key: &Key, state: &PlaybackState) -> Option<Cmd> {
         .copied()
         .find(|(arm, _)| arm(key))
         .map(|(_, make)| make(state))
+}
+
+/// Ctrl+arrow keys pan the video one step in the arrow's direction (plain
+/// arrows seek and change volume). None for every other key.
+pub fn ctrl_key_to_cmd(key: &Key) -> Option<Cmd> {
+    use player_core::cmd::VIDEO_PAN_STEP as STEP;
+    const PAN: [(NamedKey, f32, f32); 4] = [
+        (NamedKey::ArrowLeft, -STEP, 0.0),
+        (NamedKey::ArrowRight, STEP, 0.0),
+        (NamedKey::ArrowUp, 0.0, -STEP),
+        (NamedKey::ArrowDown, 0.0, STEP),
+    ];
+    let Key::Named(named) = key else { return None };
+    PAN.iter()
+        .find(|(k, _, _)| k == named)
+        .map(|&(_, dx, dy)| Cmd::AdjustVideoPan { dx, dy })
 }

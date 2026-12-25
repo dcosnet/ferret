@@ -18,11 +18,11 @@
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use crossbeam_channel::{bounded, Receiver, Sender};
 use parking_lot::Mutex;
-use rand::seq::SliceRandom;
+use rand::Rng;
 use tracing::{debug, error, info, warn};
 
 use mpv_bindings::event::{Event as MpvEvent, EventId, LogLevel};
@@ -48,8 +48,6 @@ const PROP_MEDIA_TITLE: EventId = 7;
 const PROP_SPEED: EventId = 8;
 const PROP_EOF_REACHED: EventId = 9;
 const PROP_TRACK_LIST_COUNT: EventId = 10;
-const PROP_AB_LOOP_A: EventId = 11;
-const PROP_AB_LOOP_B: EventId = 12;
 const PROP_AID: EventId = 13;
 const PROP_SID: EventId = 14;
 const PROP_SUB_VISIBILITY: EventId = 15;
@@ -247,10 +245,6 @@ fn engine_main(
         // Track list size — fires when a file loads / unloads, prompting us
         // to enumerate audio tracks via `track-list/N/...` properties.
         (PROP_TRACK_LIST_COUNT, "track-list/count", Format::Int64),
-        // A/B loop markers — observed so we keep state in sync if mpv itself
-        // changes them (e.g. via a future scripting feature).
-        (PROP_AB_LOOP_A, "ab-loop-a", Format::Double),
-        (PROP_AB_LOOP_B, "ab-loop-b", Format::Double),
         // Current audio track id (mpv `aid`). Can be "auto" or a number;
         // observe as String so we can handle "auto" cleanly.
         (PROP_AID, "aid", Format::String),
@@ -301,6 +295,10 @@ fn engine_main(
     info!("ferret engine ready");
     bus.send(EngineEvent::Ready);
 
+    // Random-mode memory (tree root, played files, queued pick) lives as
+    // long as the engine thread.
+    let mut random = RandomSession::default();
+
     // Main loop.
     loop {
         // 1. Drain pending commands (non-blocking). The first Shutdown wins
@@ -311,7 +309,7 @@ fn engine_main(
                 bus.send(EngineEvent::Shutdown);
                 return;
             }
-            if let Err(e) = apply_cmd(&mpv_arc, &bus, &cmd) {
+            if let Err(e) = apply_cmd(&mpv_arc, &bus, &cmd, &mut random) {
                 warn!("cmd apply failed: {cmd:?} -> {e}");
                 bus.send(EngineEvent::Error { message: format!("{e}") });
             }
@@ -320,7 +318,7 @@ fn engine_main(
         // 2. Wait for next mpv event with a short timeout. This keeps the
         //    loop responsive to commands even when no events arrive.
         match mpv_arc.wait_event(0.05) {
-            Ok(Some(event)) => handle_mpv_event(&event, &bus, &mpv_arc),
+            Ok(Some(event)) => handle_mpv_event(&event, &bus, &mpv_arc, &mut random),
             Ok(None) => {
                 // No event this round.
             }
@@ -337,112 +335,7 @@ fn engine_main(
     }
 }
 
-// ---- Random / shuffle file-scanning helpers --------------------------------
-
-const MEDIA_EXTENSIONS: &[&str] = &[
-    "mp4", "mkv", "avi", "mov", "wmv", "flv", "webm", "mp3", "flac",
-    "wav", "ogg", "opus", "m4a", "aac", "wma", "m2ts", "ts", "3gp",
-    "f4v", "ogv", "weba",
-];
-
-fn is_media_file(path: &Path) -> bool {
-    path.extension()
-        .and_then(|e| e.to_str())
-        .map(|e| MEDIA_EXTENSIONS.contains(&e.to_lowercase().as_str()))
-        .unwrap_or(false)
-}
-
-/// Collect media files directly in `dir` (non-recursive).
-fn collect_files_in_dir(dir: &Path) -> Vec<PathBuf> {
-    let mut files = Vec::new();
-    if let Ok(entries) = std::fs::read_dir(dir) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_file() && is_media_file(&path) {
-                files.push(path);
-            }
-        }
-    }
-    files
-}
-
-/// Recursively collect media files under `dir`.
-fn collect_files_recursive(dir: &Path) -> Vec<PathBuf> {
-    let mut files = Vec::new();
-    if let Ok(entries) = std::fs::read_dir(dir) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_file() && is_media_file(&path) {
-                files.push(path);
-            } else if path.is_dir() {
-                files.extend(collect_files_recursive(&path));
-            }
-        }
-    }
-    files
-}
-
-/// Step-aware collection: uniformly pick a subdirectory containing media,
-/// then return only the media files within that subdirectory.
-fn collect_files_step_aware(dir: &Path) -> Vec<PathBuf> {
-    let mut subdirs_with_media: Vec<PathBuf> = Vec::new();
-
-    if let Ok(entries) = std::fs::read_dir(dir) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_dir() {
-                if !collect_files_in_dir(&path).is_empty() {
-                    subdirs_with_media.push(path);
-                }
-            }
-        }
-    }
-
-    // Include files directly in the root as another candidate group.
-    let root_files = collect_files_in_dir(dir);
-    if !root_files.is_empty() {
-        subdirs_with_media.push(dir.to_path_buf());
-    }
-
-    if subdirs_with_media.is_empty() {
-        return Vec::new();
-    }
-
-    let mut rng = rand::thread_rng();
-    if let Some(chosen_dir) = subdirs_with_media.choose(&mut rng) {
-        return collect_files_in_dir(chosen_dir);
-    }
-
-    Vec::new()
-}
-
-/// Unified entry point: returns the candidate list depending on mode.
-fn collect_random_candidates(current_path: &Path, mode: RandomMode) -> Vec<PathBuf> {
-    // Determine the base directory to scan:
-    //   - If current_path is a directory, scan it directly (user loaded a
-    //     folder, media files are inside it).
-    //   - If current_path is a file, scan its parent directory (user loaded
-    //     a single file, siblings are in the same folder).
-    let dir = if current_path.is_dir() {
-        current_path
-    } else {
-        // Rust doesn't count guard conditions toward exhaustiveness, so we
-        // must cover all Option variants explicitly with Some(_) | None.
-        match current_path.parent() {
-            Some(d) if !d.as_os_str().is_empty() => d,
-            Some(_) | None => return Vec::new(),
-        }
-    };
-
-    match mode {
-        RandomMode::Off => Vec::new(),
-        RandomMode::SameFolder => collect_files_in_dir(dir),
-        RandomMode::WholeTree => collect_files_recursive(dir),
-        RandomMode::StepAware => collect_files_step_aware(dir),
-    }
-}
-
-fn apply_cmd(mpv: &MpvHandle, bus: &EngineEventBus, cmd: &Cmd) -> CoreResult<()> {
+fn apply_cmd(mpv: &MpvHandle, bus: &EngineEventBus, cmd: &Cmd, random: &mut RandomSession) -> CoreResult<()> {
     match cmd {
         Cmd::LoadFile { path, options } => {
             let mpv_cmd = build_loadfile(path, options)?;
@@ -484,8 +377,8 @@ fn apply_cmd(mpv: &MpvHandle, bus: &EngineEventBus, cmd: &Cmd) -> CoreResult<()>
         }
         Cmd::AdjustVolume(delta) => {
             let cur = mpv.get_property_f64("volume").unwrap_or(0.0) / 100.0;
-            let new_v = (cur + (*delta as f64)).clamp(0.0, 1.0);
-            mpv.set_property(&Property::double("volume", (new_v * 100.0) as f64))?;
+            let new_v = (cur + f64::from(*delta)).clamp(0.0, 1.0);
+            mpv.set_property(&Property::double("volume", new_v * 100.0))?;
             Ok(())
         }
         Cmd::ToggleMute => {
@@ -646,7 +539,7 @@ fn apply_cmd(mpv: &MpvHandle, bus: &EngineEventBus, cmd: &Cmd) -> CoreResult<()>
             // `deg` is `&u16` here (we match on `&Cmd`); deref before forwarding
             // so the result is `u16`, not `&u16`.
             const ALLOWED: &[u16] = &[0, 90, 180, 270];
-            let deg: u16 = ALLOWED.contains(deg).then_some(*deg).unwrap_or(0);
+            let deg: u16 = if ALLOWED.contains(deg) { *deg } else { 0 };
             mpv.set_property_string("video-rotate", &deg.to_string())?;
             bus.update_state(|s| s.video_rotate = deg);
             bus.send(EngineEvent::StateChanged);
@@ -732,91 +625,37 @@ fn apply_cmd(mpv: &MpvHandle, bus: &EngineEventBus, cmd: &Cmd) -> CoreResult<()>
 
         // ---- A/B markers -----------------------------------------------
 
-        Cmd::SetMarkerA => {
-            let pos = mpv.get_property_f64("time-pos").ok();
-            if let Some(t) = pos {
-                mpv.set_property(&Property::double("ab-loop-a", t))?;
-                bus.update_state(|s| s.marker_a = Some(t));
-                bus.send(EngineEvent::StateChanged);
-                info!("marker A set at {t:.3}s");
-            } else {
-                warn!("SetMarkerA: no time-pos available (no file loaded?)");
-            }
-            Ok(())
-        }
-        Cmd::SetMarkerB => {
-            let pos = mpv.get_property_f64("time-pos").ok();
-            if let Some(t) = pos {
-                mpv.set_property(&Property::double("ab-loop-b", t))?;
-                bus.update_state(|s| s.marker_b = Some(t));
-                bus.send(EngineEvent::StateChanged);
-                info!("marker B set at {t:.3}s");
-            } else {
-                warn!("SetMarkerB: no time-pos available (no file loaded?)");
-            }
-            Ok(())
-        }
+        Cmd::SetMarkerA => place_marker_now(mpv, bus, Marker::A),
+        Cmd::SetMarkerB => place_marker_now(mpv, bus, Marker::B),
         Cmd::ClearMarkers => {
-            // mpv uses "no" to disable ab-loop-a/b. Setting to 0 doesn't work
-            // — we must use the string form.
-            mpv.set_property_string("ab-loop-a", "no")?;
-            mpv.set_property_string("ab-loop-b", "no")?;
             bus.update_state(|s| {
                 s.marker_a = None;
                 s.marker_b = None;
                 s.marker_loop_enabled = false;
             });
+            sync_ab_loop(mpv, bus)?;
             bus.send(EngineEvent::StateChanged);
             info!("markers cleared");
             Ok(())
         }
         Cmd::ToggleMarkerLoop => {
-            // mpv has no separate "ab-loop enable" property — when both
-            // ab-loop-a and ab-loop-b are set to non-"no" values, looping
-            // happens automatically. So our toggle is:
-            //   * If we're "off" → require both markers set; if so, mark as
-            //     "on" (looping is already active because the markers are set).
-            //     If either marker is missing, surface an error.
-            //   * If we're "on" → mark as "off" but keep the markers (so the
-            //     user can re-enable without resetting them). We achieve this
-            //     by temporarily clearing the markers... but that loses them.
-            //
-            // Cleaner approach: when toggling OFF, we DON'T clear markers —
-            // we just clear `marker_loop_enabled` in our state. mpv will keep
-            // looping, so to actually STOP the loop we have to also clear
-            // ab-loop-a/b. So toggle OFF = clear markers.
-            //
-            // Net behavior: toggle ON = require both markers, set flag.
-            //                toggle OFF = clear markers + flag.
-            let now_enabled = {
-                let st = bus.snapshot();
-                !st.marker_loop_enabled
-            };
-            if now_enabled {
-                let a = mpv.get_property_string("ab-loop-a").ok().flatten();
-                let b = mpv.get_property_string("ab-loop-b").ok().flatten();
-                let a_set = a.as_deref().map(|s| s != "no").unwrap_or(false);
-                let b_set = b.as_deref().map(|s| s != "no").unwrap_or(false);
-                if !a_set || !b_set {
-                    bus.send(EngineEvent::Error {
-                        message: "Need both A and B markers before enabling A→B loop".into(),
-                    });
-                    return Ok(());
-                }
-                // Markers are set — mpv is already looping. Just update our flag.
-                bus.update_state(|s| s.marker_loop_enabled = true);
-            } else {
-                // Toggle OFF — clear the markers to actually stop the loop.
-                mpv.set_property_string("ab-loop-a", "no")?;
-                mpv.set_property_string("ab-loop-b", "no")?;
-                bus.update_state(|s| {
-                    s.marker_a = None;
-                    s.marker_b = None;
-                    s.marker_loop_enabled = false;
+            let st = bus.snapshot();
+            let enable = !st.marker_loop_enabled;
+            if enable && (st.marker_a.is_none() || st.marker_b.is_none()) {
+                bus.send(EngineEvent::Error {
+                    message: "Set both A and B markers before turning on the A-B loop".into(),
                 });
+                return Ok(());
+            }
+            // Turning the loop off keeps the markers, so it can be turned on
+            // again without placing them anew.
+            bus.update_state(|s| s.marker_loop_enabled = enable);
+            sync_ab_loop(mpv, bus)?;
+            if enable {
+                jump_into_ab_range(mpv, bus)?;
             }
             bus.send(EngineEvent::StateChanged);
-            info!("marker loop {}", if now_enabled { "ON" } else { "OFF" });
+            info!("A-B loop {}", if enable { "on" } else { "off" });
             Ok(())
         }
         Cmd::ExportMarkers { path, format } => {
@@ -837,23 +676,13 @@ fn apply_cmd(mpv: &MpvHandle, bus: &EngineEventBus, cmd: &Cmd) -> CoreResult<()>
         Cmd::ImportMarkers { path } => {
             match import_markers_from_file(path) {
                 Ok((a, b)) => {
-                    // Apply A marker if present.
-                    if let Some(t) = a {
-                        mpv.set_property(&Property::double("ab-loop-a", t))?;
-                        bus.update_state(|s| s.marker_a = Some(t));
-                    } else {
-                        mpv.set_property_string("ab-loop-a", "no")?;
-                        bus.update_state(|s| s.marker_a = None);
-                    }
-                    // Apply B marker if present.
-                    if let Some(t) = b {
-                        mpv.set_property(&Property::double("ab-loop-b", t))?;
-                        bus.update_state(|s| s.marker_b = Some(t));
-                    } else {
-                        mpv.set_property_string("ab-loop-b", "no")?;
-                        bus.update_state(|s| s.marker_b = None);
-                    }
-                    bus.update_state(|s| s.marker_loop_enabled = a.is_some() && b.is_some());
+                    let (a, b) = order_markers(a, b);
+                    bus.update_state(|s| {
+                        s.marker_a = a;
+                        s.marker_b = b;
+                        s.marker_loop_enabled = a.is_some() && b.is_some();
+                    });
+                    sync_ab_loop(mpv, bus)?;
                     bus.send(EngineEvent::StateChanged);
                     info!("markers imported from {path} (A={a:?}, B={b:?})");
                     Ok(())
@@ -877,48 +706,342 @@ fn apply_cmd(mpv: &MpvHandle, bus: &EngineEventBus, cmd: &Cmd) -> CoreResult<()>
 
         // ---- Random / shuffle -------------------------------------------
 
-        Cmd::SetRandomMode(mode) => {
-            bus.update_state(|s| s.random_mode = *mode);
-            bus.send(EngineEvent::StateChanged);
-            info!("random mode set to {}", mode.label());
-            Ok(())
-        }
-        Cmd::RandomNext => {
-            let path_snapshot = bus.snapshot().path.clone();
-            let mode = bus.snapshot().random_mode;
-            if let Some(ref current) = path_snapshot {
-                let current_path = Path::new(current);
-                let candidates = collect_random_candidates(current_path, mode);
-                if candidates.is_empty() {
-                    let msg = format!("no media files found for random mode ({})", mode.label());
-                    warn!("{msg}");
-                    bus.send(EngineEvent::Error { message: msg });
-                    return Ok(());
-                }
-                let mut rng = rand::thread_rng();
-                let pick = candidates.choose(&mut rng).unwrap();
-                info!("random next: {}", pick.display());
-                let path_str = pick.to_string_lossy().into_owned();
-                let mpv_cmd = mpv_bindings::command::Command::loadfile(
-                    &path_str,
-                    mpv_bindings::command::LoadMode::Replace,
-                )?;
-                mpv.command(&mpv_cmd)?;
-                // Unpause so the new file starts playing.
-                mpv.set_property(&Property::flag("pause", false))?;
-            } else {
-                bus.send(EngineEvent::Error {
-                    message: "Random Next: no file currently loaded".into(),
-                });
-            }
-            Ok(())
-        }
+        Cmd::SetRandomMode(mode) => set_random_mode(mpv, bus, random, *mode),
+        Cmd::RandomNext => random_next(mpv, bus, random),
+        Cmd::DeleteCurrentFile { path } => delete_current_file(mpv, bus, random, path),
 
         Cmd::Shutdown => unreachable!("handled by caller"),
     }
 }
 
-fn handle_mpv_event(event: &MpvEvent, bus: &EngineEventBus, mpv: &MpvHandle) {
+// ---- Random / shuffle ------------------------------------------------------------
+//
+// Standard shuffles mpv's queue in place (`playlist-shuffle`), so mpv's own
+// end-of-file advance, Next and Previous follow the shuffled order. The folder
+// modes keep one picked file queued right after the current entry: mpv plays
+// it at end of file or on Next, and Previous walks back through what played.
+
+#[derive(Debug, Default)]
+struct RandomSession {
+    picker: crate::random::RandomPicker,
+    /// File this session queued after the current entry and that has not
+    /// started yet.
+    pending: Option<String>,
+    /// True while the queue is in mpv's shuffled order (Standard).
+    shuffled: bool,
+}
+
+/// (entry count, index of the playing entry or -1).
+fn queue_shape(mpv: &MpvHandle) -> (i64, i64) {
+    let count = mpv.get_property_i64("playlist-count").unwrap_or(0);
+    let pos = mpv.get_property_i64("playlist-playing-pos").unwrap_or(-1);
+    (count, pos)
+}
+
+fn run(mpv: &MpvHandle, args: &[&str]) -> CoreResult<()> {
+    let mut cmd = mpv_bindings::command::Command::new();
+    for a in args {
+        cmd = cmd.arg(*a)?;
+    }
+    mpv.command(&cmd)?;
+    Ok(())
+}
+
+/// Queue `path` right after the playing entry.
+fn insert_after_current(mpv: &MpvHandle, path: &str) -> CoreResult<()> {
+    run(mpv, &["loadfile", path, "append"])?;
+    let (count, pos) = queue_shape(mpv);
+    let last = count - 1;
+    let target = pos + 1;
+    if pos >= 0 && target < last {
+        run(mpv, &["playlist-move", &last.to_string(), &target.to_string()])?;
+    }
+    Ok(())
+}
+
+/// Index of the first entry after the playing one whose file is `path`.
+fn queued_index_after_current(mpv: &MpvHandle, path: &str) -> Option<i64> {
+    let (count, pos) = queue_shape(mpv);
+    ((pos + 1).max(0)..count).find(|i| {
+        mpv.get_property_string(&format!("playlist/{i}/filename"))
+            .ok()
+            .flatten()
+            .is_some_and(|f| f == path)
+    })
+}
+
+impl RandomSession {
+    /// Take the queued, not yet played pick back out of the queue.
+    fn drop_pending(&mut self, mpv: &MpvHandle) -> CoreResult<()> {
+        if let Some(path) = self.pending.take() {
+            if let Some(i) = queued_index_after_current(mpv, &path) {
+                run(mpv, &["playlist-remove", &i.to_string()])?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Mode used for picking from disk: the folder modes as they are, and
+    /// Standard when the queue holds nothing else to shuffle.
+    fn disk_mode(mode: RandomMode, queue_len: i64) -> Option<RandomMode> {
+        match mode {
+            RandomMode::Off => None,
+            RandomMode::Standard if queue_len > 1 => None,
+            m => Some(m),
+        }
+    }
+
+    /// Make sure the next entry is a random pick when a folder mode is on.
+    fn prepare_next(&mut self, mpv: &MpvHandle, bus: &EngineEventBus) -> CoreResult<()> {
+        if self.pending.is_some() {
+            return Ok(());
+        }
+        let st = bus.snapshot();
+        // Standard picks from disk only when there was no queue to shuffle;
+        // entries this session queued itself do not count as one.
+        let (count, _) = queue_shape(mpv);
+        let queue_len = if self.shuffled { count } else { count.min(1) };
+        let Some(mode) = Self::disk_mode(st.random_mode, queue_len) else {
+            return Ok(());
+        };
+        let Some(current) = st.path.clone() else { return Ok(()) };
+        if let Some(pick) = self.picker.pick(Path::new(&current), mode, &mut rand::thread_rng()) {
+            let pick = pick.to_string_lossy().into_owned();
+            insert_after_current(mpv, &pick)?;
+            refresh_playlist(mpv, bus);
+            debug!("random: queued {pick}");
+            self.pending = Some(pick);
+        }
+        Ok(())
+    }
+
+    fn on_file_loaded(&mut self, mpv: &MpvHandle, bus: &EngineEventBus, path: &str) {
+        self.picker.mark_played(Path::new(path));
+        if self.pending.as_deref() == Some(path) {
+            self.pending = None;
+        } else if let Err(e) = self.drop_pending(mpv) {
+            // The user jumped elsewhere; the queued pick does not follow the new file.
+            warn!("random: removing stale pick: {e}");
+        }
+        if let Err(e) = self.prepare_next(mpv, bus) {
+            warn!("random: queueing next pick: {e}");
+        }
+    }
+}
+
+fn set_random_mode(mpv: &MpvHandle, bus: &EngineEventBus, random: &mut RandomSession, mode: RandomMode) -> CoreResult<()> {
+    random.drop_pending(mpv)?;
+    if random.shuffled {
+        run(mpv, &["playlist-unshuffle"])?;
+        random.shuffled = false;
+    }
+    random.picker.reset();
+    bus.update_state(|s| s.random_mode = mode);
+    let (count, _) = queue_shape(mpv);
+    if mode == RandomMode::Standard && count > 1 {
+        run(mpv, &["playlist-shuffle"])?;
+        random.shuffled = true;
+        // Put the playing entry first so the whole shuffled queue lies ahead.
+        let (_, pos_after) = queue_shape(mpv);
+        if pos_after > 0 {
+            run(mpv, &["playlist-move", &pos_after.to_string(), "0"])?;
+        }
+    }
+    refresh_playlist(mpv, bus);
+    random.prepare_next(mpv, bus)?;
+    bus.send(EngineEvent::StateChanged);
+    info!("random mode set to {}", mode.label());
+    Ok(())
+}
+
+/// The `R` key / Random Next: jump to a random file now. With the mode Off it
+/// acts as Standard for this one jump.
+fn random_next(mpv: &MpvHandle, bus: &EngineEventBus, random: &mut RandomSession) -> CoreResult<()> {
+    let st = bus.snapshot();
+    let Some(current) = st.path.clone() else {
+        bus.send(EngineEvent::Error { message: "Random Next: no file loaded".into() });
+        return Ok(());
+    };
+    let mode = match st.random_mode {
+        RandomMode::Off => RandomMode::Standard,
+        m => m,
+    };
+    let (count, pos) = queue_shape(mpv);
+    if random.pending.is_some() {
+        run(mpv, &["playlist-next", "force"])?;
+    } else if mode == RandomMode::Standard && count > 1 {
+        // A random other queue entry.
+        let mut idx = rand::thread_rng().gen_range(0..count - 1);
+        if idx >= pos {
+            idx += 1;
+        }
+        run(mpv, &["playlist-play-index", &idx.to_string()])?;
+    } else {
+        let disk_mode = RandomSession::disk_mode(mode, 1).unwrap_or(RandomMode::SameFolder);
+        let Some(pick) = random.picker.pick(Path::new(&current), disk_mode, &mut rand::thread_rng()) else {
+            bus.send(EngineEvent::Error { message: format!("No other media files for {}", mode.label()) });
+            return Ok(());
+        };
+        let pick = pick.to_string_lossy().into_owned();
+        insert_after_current(mpv, &pick)?;
+        random.pending = Some(pick);
+        run(mpv, &["playlist-next", "force"])?;
+    }
+    mpv.set_property(&Property::flag("pause", false))?;
+    Ok(())
+}
+
+/// Move the playing file to the Trash. The queue entry goes first, so mpv
+/// moves on to the next entry (or goes idle) and lets go of the file.
+fn delete_current_file(mpv: &MpvHandle, bus: &EngineEventBus, random: &mut RandomSession, path: &str) -> CoreResult<()> {
+    let st = bus.snapshot();
+    if st.path.as_deref() != Some(path) {
+        bus.send(EngineEvent::Error { message: "Not deleted: a different file is playing now".into() });
+        return Ok(());
+    }
+    let file = Path::new(path);
+    if !file.is_file() {
+        bus.send(EngineEvent::Error { message: "Not deleted: only local files can be deleted".into() });
+        return Ok(());
+    }
+    // With a folder mode on, queue the next pick before the current entry goes.
+    random.prepare_next(mpv, bus)?;
+    run(mpv, &["playlist-remove", "current"])?;
+    // Earlier entries of the same file (replays, random history) would point
+    // at nothing once it is in the Trash.
+    let (count, _) = queue_shape(mpv);
+    for i in (0..count).rev() {
+        let same = mpv
+            .get_property_string(&format!("playlist/{i}/filename"))
+            .ok()
+            .flatten()
+            .is_some_and(|f| f == path);
+        if same {
+            run(mpv, &["playlist-remove", &i.to_string()])?;
+        }
+    }
+    refresh_playlist(mpv, bus);
+    let name = file.file_name().map_or_else(|| path.to_string(), |n| n.to_string_lossy().into_owned());
+    match trash::delete(file) {
+        Ok(()) => {
+            info!("moved to Trash: {path}");
+            bus.send(EngineEvent::Notice { message: format!("Moved to Trash: {name}") });
+        }
+        Err(e) => {
+            warn!("trash {path}: {e}");
+            bus.send(EngineEvent::Error { message: format!("Could not move {name} to Trash: {e}") });
+        }
+    }
+    Ok(())
+}
+
+// ---- A-B loop ----------------------------------------------------------------
+//
+// The markers live in `PlaybackState`; mpv's `ab-loop-a` / `ab-loop-b` are set
+// only while the loop is on. mpv loops as soon as both options hold a time, so
+// mirroring the markers unconditionally would loop with the toggle shown off.
+
+/// Shortest A-B span accepted, in seconds. Two markers closer than this are
+/// a double click on the same spot, not a loop.
+const MIN_AB_SPAN: f64 = 0.05;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Marker {
+    A,
+    B,
+}
+
+/// Put both markers in playback order: A is never after B.
+fn order_markers(a: Option<f64>, b: Option<f64>) -> (Option<f64>, Option<f64>) {
+    match (a, b) {
+        (Some(x), Some(y)) if x > y => (Some(y), Some(x)),
+        pair => pair,
+    }
+}
+
+/// Markers after placing `which` at `t`. A marker placed past its partner
+/// swaps roles with it, so the pair always reads A before B. Err when the
+/// two would sit on the same spot.
+fn place_marker(
+    a: Option<f64>,
+    b: Option<f64>,
+    which: Marker,
+    t: f64,
+) -> Result<(Option<f64>, Option<f64>), &'static str> {
+    let (a, b) = match which {
+        Marker::A => (Some(t), b),
+        Marker::B => (a, Some(t)),
+    };
+    if let (Some(x), Some(y)) = (a, b) {
+        if (x - y).abs() < MIN_AB_SPAN {
+            return Err("A and B are at the same position");
+        }
+    }
+    Ok(order_markers(a, b))
+}
+
+/// Mirror the loop into mpv: both times while it is on, "no" otherwise.
+fn sync_ab_loop(mpv: &MpvHandle, bus: &EngineEventBus) -> CoreResult<()> {
+    let st = bus.snapshot();
+    match (st.marker_loop_enabled, st.marker_a, st.marker_b) {
+        (true, Some(a), Some(b)) => {
+            mpv.set_property(&Property::double("ab-loop-a", a))?;
+            mpv.set_property(&Property::double("ab-loop-b", b))?;
+        }
+        _ => {
+            // mpv takes the string "no" to unset; 0 would be a real time.
+            mpv.set_property_string("ab-loop-a", "no")?;
+            mpv.set_property_string("ab-loop-b", "no")?;
+        }
+    }
+    Ok(())
+}
+
+/// When the loop turns on with playback outside A..B, start at A: mpv only
+/// jumps back when playback crosses B.
+fn jump_into_ab_range(mpv: &MpvHandle, bus: &EngineEventBus) -> CoreResult<()> {
+    let st = bus.snapshot();
+    let (Some(a), Some(b)) = (st.marker_a, st.marker_b) else {
+        return Ok(());
+    };
+    let pos = mpv.get_property_f64("time-pos").ok();
+    if pos.is_some_and(|p| p < a || p > b) {
+        let cmd = build_seek(a, mpv_bindings::command::SeekMode::Absolute, mpv_bindings::command::SeekFlags::Exact)?;
+        mpv.command(&cmd)?;
+    }
+    Ok(())
+}
+
+/// Drop marker `which` at the current position. Completing the pair turns the
+/// loop on; moving a marker of a running loop moves the loop with it.
+fn place_marker_now(mpv: &MpvHandle, bus: &EngineEventBus, which: Marker) -> CoreResult<()> {
+    let Ok(t) = mpv.get_property_f64("time-pos") else {
+        warn!("set marker {which:?}: no playback position (no file loaded?)");
+        return Ok(());
+    };
+    let st = bus.snapshot();
+    let (a, b) = match place_marker(st.marker_a, st.marker_b, which, t) {
+        Ok(pair) => pair,
+        Err(msg) => {
+            bus.send(EngineEvent::Error { message: msg.into() });
+            return Ok(());
+        }
+    };
+    let completes_pair = (st.marker_a.is_none() || st.marker_b.is_none()) && a.is_some() && b.is_some();
+    bus.update_state(|s| {
+        s.marker_a = a;
+        s.marker_b = b;
+        if completes_pair {
+            s.marker_loop_enabled = true;
+        }
+    });
+    sync_ab_loop(mpv, bus)?;
+    bus.send(EngineEvent::StateChanged);
+    info!("marker {which:?} set at {t:.3}s (A={a:?}, B={b:?})");
+    Ok(())
+}
+
+fn handle_mpv_event(event: &MpvEvent, bus: &EngineEventBus, mpv: &MpvHandle, random: &mut RandomSession) {
     match event {
         MpvEvent::StartFile => {
             debug!("mpv: start-file");
@@ -928,7 +1051,14 @@ fn handle_mpv_event(event: &MpvEvent, bus: &EngineEventBus, mpv: &MpvHandle) {
             debug!("mpv: file-loaded");
             // Pull metadata immediately so the UI has it.
             let path = mpv.get_property_string("path").ok().flatten().unwrap_or_default();
-            let title = mpv.get_property_string("media-title").ok().flatten();
+            let raw_title = mpv.get_property_string("media-title").ok().flatten();
+            // Container title tags are the main source of garbled titles
+            // (broken encodings, embedded control codes). If the tag is not
+            // clean display text, fall back to the file name.
+            let title = raw_title
+                .as_deref()
+                .and_then(clean_display_string)
+                .or_else(|| file_stem_display(&path));
             let duration = mpv.get_property_f64("duration").ok();
             let time_pos = mpv.get_property_f64("time-pos").ok();
             bus.update_state(|s| {
@@ -942,12 +1072,18 @@ fn handle_mpv_event(event: &MpvEvent, bus: &EngineEventBus, mpv: &MpvHandle) {
                 s.marker_b = None;
                 s.marker_loop_enabled = false;
             });
+            // mpv's ab-loop-a/b are global options: unset them too, or the
+            // new file would loop at the old file's times.
+            if let Err(e) = sync_ab_loop(mpv, bus) {
+                warn!("clearing A-B loop for the new file: {e}");
+            }
             // Refresh audio tracks — track-list/count may not have fired yet.
             refresh_audio_tracks(mpv, bus);
             // Same for the queue: the first loadfile replaces the (empty)
             // playlist, later ones append; either way the mirror should be
             // correct the moment the file comes up.
             refresh_playlist(mpv, bus);
+            random.on_file_loaded(mpv, bus, &path);
             bus.send(EngineEvent::FileLoaded { path, title });
         }
         MpvEvent::EndFile { reason, error } => {
@@ -1025,7 +1161,12 @@ fn apply_property_change(
             (PROP_VOLUME, V::Double(d)) => s.volume = (*d as f32 / 100.0).clamp(0.0, 1.0),
             (PROP_MUTE, V::Flag(b)) => s.muted = *b,
             (PROP_PATH, V::String(s2)) => s.path = Some(s2.clone()),
-            (PROP_MEDIA_TITLE, V::String(s2)) => s.title = Some(s2.clone()),
+            (PROP_MEDIA_TITLE, V::String(s2)) => {
+                // Same hygiene as at FileLoaded: reject broken tag text and
+                // fall back to the file name instead of showing garbage.
+                s.title = clean_display_string(s2)
+                    .or_else(|| s.path.as_deref().and_then(file_stem_display));
+            }
             (PROP_SPEED, V::Double(d)) => s.speed = *d as f32,
             (PROP_EOF_REACHED, V::Flag(_)) => {
                 // eof-reached fires before end-file; let end-file drive the state change.
@@ -1049,18 +1190,15 @@ fn apply_property_change(
             (PROP_VIDEO_PAN_Y, V::Double(d)) => s.video_pan_y = *d as f32,
             (PROP_VIDEO_WIDTH, V::Int64(w)) => s.video_width = (*w).max(0) as u32,
             (PROP_VIDEO_HEIGHT, V::Int64(h)) => s.video_height = (*h).max(0) as u32,
-            (PROP_AB_LOOP_A, V::Double(d)) => s.marker_a = Some(*d),
-            (PROP_AB_LOOP_A, V::String(st)) => {
-                // mpv returns "no" when ab-loop-a is unset, or a number string.
-                s.marker_a = if st == "no" { None } else { st.parse::<f64>().ok() };
-            }
-            (PROP_AB_LOOP_B, V::Double(d)) => s.marker_b = Some(*d),
-            (PROP_AB_LOOP_B, V::String(st)) => {
-                s.marker_b = if st == "no" { None } else { st.parse::<f64>().ok() };
-            }
             (PROP_AID, V::String(st)) => {
-                // "auto" or a number. None means auto.
-                s.current_audio_track = st.parse::<i64>().ok();
+                // A number, or "auto"/"no". "auto" says nothing about which
+                // track mpv picked: keep the one the track list marks as
+                // selected and re-read the list.
+                s.current_audio_track = st
+                    .parse::<i64>()
+                    .ok()
+                    .or_else(|| s.audio_tracks.iter().find(|t| t.selected).map(|t| t.id));
+                want_track_refresh = true;
             }
             (PROP_AID, V::Int64(id)) => s.current_audio_track = Some(*id),
             (PROP_SID, V::String(st)) => {
@@ -1075,8 +1213,6 @@ fn apply_property_change(
                 match tag {
                     PROP_TIME_POS => s.time_pos = None,
                     PROP_DURATION => s.duration = None,
-                    PROP_AB_LOOP_A => s.marker_a = None,
-                    PROP_AB_LOOP_B => s.marker_b = None,
                     PROP_AID => s.current_audio_track = None,
                     PROP_SID => s.current_subtitle_track = None,
                     PROP_PLAYLIST_POS => s.playlist_pos = -1,
@@ -1172,7 +1308,11 @@ fn read_track(mpv: &MpvHandle, i: i64) -> Option<Track> {
     Some(Track {
         id: mpv.get_property_i64(&format!("track-list/{i}/id")).unwrap_or(0),
         kind,
-        title: mpv.get_property_string(&format!("track-list/{i}/title")).ok().flatten(),
+        title: mpv
+            .get_property_string(&format!("track-list/{i}/title"))
+            .ok()
+            .flatten()
+            .and_then(|t| clean_display_string(&t)),
         lang: mpv.get_property_string(&format!("track-list/{i}/lang")).ok().flatten(),
         selected: mpv.get_property_flag(&format!("track-list/{i}/selected")).unwrap_or(false),
         default: mpv.get_property_flag(&format!("track-list/{i}/default")).unwrap_or(false),
@@ -1508,5 +1648,124 @@ fn unsafe_libmpv_error_string(code: i32) -> String {
             return format!("mpv error {code}");
         }
         std::ffi::CStr::from_ptr(p).to_string_lossy().into_owned()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Title / metadata display hygiene
+// ---------------------------------------------------------------------------
+
+/// Sanitize a metadata string (media title, track title) for single-line UI
+/// display:
+///
+/// - control characters (newlines, tabs, C0/C1 codes) become spaces,
+/// - runs of whitespace collapse to a single space,
+/// - leading/trailing whitespace is trimmed.
+///
+/// Returns `None` when nothing printable remains, or when the string contains
+/// U+FFFD — the replacement character our lossy FFI decode inserts for bytes
+/// that were not valid UTF-8. A tag that decodes that badly is garbage (wrong
+/// charset in the file's metadata), and the caller should fall back to the
+/// file name rather than render mojibake.
+fn clean_display_string(raw: &str) -> Option<String> {
+    if raw.contains('\u{FFFD}') {
+        return None;
+    }
+    let mut out = String::with_capacity(raw.len());
+    let mut last_was_space = true; // also trims leading whitespace
+    for c in raw.chars() {
+        let c = if c.is_control() { ' ' } else { c };
+        if c.is_whitespace() {
+            if !last_was_space {
+                out.push(' ');
+            }
+            last_was_space = true;
+        } else {
+            out.push(c);
+            last_was_space = false;
+        }
+    }
+    let trimmed = out.trim_end().to_owned();
+    if trimmed.is_empty() { None } else { Some(trimmed) }
+}
+
+/// Human-friendly display name for a media path: the file name without its
+/// extension. Falls back to the whole path when there is no file stem.
+fn file_stem_display(path: &str) -> Option<String> {
+    let stem = Path::new(path)
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.to_owned());
+    clean_display_string(&stem).or_else(|| clean_display_string(path))
+}
+
+#[cfg(test)]
+mod title_tests {
+    use super::{clean_display_string, file_stem_display};
+
+    #[test]
+    fn keeps_plain_titles() {
+        assert_eq!(
+            clean_display_string("Director's Commentary").as_deref(),
+            Some("Director's Commentary")
+        );
+    }
+
+    #[test]
+    fn strips_control_chars_and_collapses_whitespace() {
+        assert_eq!(
+            clean_display_string("Episode\t12\r\n-\tFinale  ").as_deref(),
+            Some("Episode 12 - Finale")
+        );
+    }
+
+    #[test]
+    fn rejects_broken_utf8_and_empty() {
+        assert_eq!(clean_display_string("Brok\u{FFFD}en"), None);
+        assert_eq!(clean_display_string(""), None);
+        assert_eq!(clean_display_string("  \u{0000}\u{0001} "), None);
+    }
+
+    #[test]
+    fn file_stem_strips_extension_and_directories() {
+        assert_eq!(
+            file_stem_display("/media/movies/2001 - A Space Odyssey.mkv").as_deref(),
+            Some("2001 - A Space Odyssey")
+        );
+        assert_eq!(file_stem_display("plainname.mp4").as_deref(), Some("plainname"));
+    }
+}
+
+#[cfg(test)]
+mod ab_marker_tests {
+    use super::{order_markers, place_marker, Marker};
+
+    #[test]
+    fn first_marker_alone_is_kept() {
+        assert_eq!(place_marker(None, None, Marker::A, 5.0), Ok((Some(5.0), None)));
+        assert_eq!(place_marker(None, None, Marker::B, 9.0), Ok((None, Some(9.0))));
+    }
+
+    #[test]
+    fn b_placed_before_a_swaps_roles() {
+        assert_eq!(place_marker(Some(10.0), None, Marker::B, 4.0), Ok((Some(4.0), Some(10.0))));
+        assert_eq!(place_marker(None, Some(3.0), Marker::A, 8.0), Ok((Some(3.0), Some(8.0))));
+    }
+
+    #[test]
+    fn moving_a_marker_keeps_the_other() {
+        assert_eq!(place_marker(Some(2.0), Some(9.0), Marker::A, 5.0), Ok((Some(5.0), Some(9.0))));
+        assert_eq!(place_marker(Some(2.0), Some(9.0), Marker::B, 6.0), Ok((Some(2.0), Some(6.0))));
+    }
+
+    #[test]
+    fn same_spot_is_refused() {
+        assert!(place_marker(Some(5.0), None, Marker::B, 5.01).is_err());
+    }
+
+    #[test]
+    fn imported_markers_are_ordered() {
+        assert_eq!(order_markers(Some(9.0), Some(1.0)), (Some(1.0), Some(9.0)));
+        assert_eq!(order_markers(None, Some(1.0)), (None, Some(1.0)));
     }
 }

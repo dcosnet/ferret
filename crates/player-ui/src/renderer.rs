@@ -44,8 +44,8 @@ pub struct OverlayRenderer {
     /// the X window — the video window underneath shows through with NO
     /// dependence on compositors, EGL/Vulkan alpha modes, or window
     /// visuals. This is what makes "no video output" structurally
-    /// impossible: the overlay can no longer blanket the video with a
-    /// possibly-opaque surface.
+    /// impossible: the overlay cannot blanket the video with a possibly-opaque
+    /// surface.
     pub painted_rects: Vec<egui::Rect>,
     /// Timestamp until which the overlay must clear opaque (dark grey)
     /// instead of transparent. Set by `resize()`, `suppress_transparency()`,
@@ -165,6 +165,16 @@ impl OverlayRenderer {
         );
 
         let egui_ctx = egui::Context::default();
+        // No drop shadows on menus, popups or dialogs: the overlay window's
+        // X11 shape follows the painted pixels, so a soft shadow turns into an
+        // opaque black box around every menu.
+        egui_ctx.style_mut(|style| {
+            style.visuals.popup_shadow = egui::epaint::Shadow::NONE;
+            style.visuals.window_shadow = egui::epaint::Shadow::NONE;
+        });
+        // Full-Unicode font fallbacks (CJK, Arabic, ...) BEFORE the first
+        // frame, so titles never rasterize as missing-glyph squares.
+        crate::fonts::install(&egui_ctx);
         let mut app = OverlayApp::new(state, event_rx, cmd_tx);
         app.window_size = egui::vec2(size.width as f32, size.height as f32);
 
@@ -339,7 +349,7 @@ impl OverlayRenderer {
             };
             self.egui_renderer.render(rpass_static, &paint_jobs, &screen_descriptor);
         }
-        // rpass is dropped here; encoder is no longer borrowed.
+        // rpass is dropped here, which ends its borrow of the encoder.
 
         // Free dropped textures.
         for id in &full_output.textures_delta.free {
@@ -422,7 +432,14 @@ pub fn painted_pixel_rects(shapes: &[egui::epaint::ClippedShape], pad: f32) -> V
         })
         .collect();
 
-    coalesce_rects(&mut rects, 4);
+    // Tight merges first: only pairs whose bounding box adds next to no
+    // unpainted area (glyph runs on a line, stacked widgets). An L-shape such
+    // as the menu bar plus an open dropdown stays two rects, so the empty
+    // corner beside the dropdown is not painted black.
+    coalesce_rects(&mut rects, 4, Some(MAX_MERGE_WASTE));
+    if rects.len() > MAX_SHAPE_RECTS {
+        coalesce_rects(&mut rects, 4, None);
+    }
 
     if rects.len() > MAX_SHAPE_RECTS {
         // Too fragmented — collapse to the overall union. The X server
@@ -438,15 +455,33 @@ pub fn painted_pixel_rects(shapes: &[egui::epaint::ClippedShape], pad: f32) -> V
     rects
 }
 
-/// Merge overlapping rects until stable (bounded passes). Adjacent glyph
-/// runs and widget clusters collapse into a handful of rects this way, so
-/// the X11 shape request stays tiny.
-fn coalesce_rects(rects: &mut Vec<egui::Rect>, max_passes: usize) {
+/// Share of a merged rect allowed to be area neither input covered.
+const MAX_MERGE_WASTE: f32 = 0.05;
+
+fn area(r: egui::Rect) -> f32 {
+    r.width().max(0.0) * r.height().max(0.0)
+}
+
+/// True when merging `a` and `b` into their bounding box claims at most
+/// `max_waste` of that box as area neither of them painted.
+fn merge_is_tight(a: egui::Rect, b: egui::Rect, max_waste: f32) -> bool {
+    let union = a.union(b);
+    let covered = area(a) + area(b) - area(a.intersect(b));
+    area(union) - covered <= max_waste * area(union)
+}
+
+/// Merge overlapping rects until stable (bounded passes), so the X11 shape
+/// request stays small. With `max_waste`, only tight merges happen; without
+/// it, any overlapping pair merges.
+fn coalesce_rects(rects: &mut Vec<egui::Rect>, max_passes: usize, max_waste: Option<f32>) {
     for _ in 0..max_passes {
         let mut out: Vec<egui::Rect> = Vec::with_capacity(rects.len());
         let mut merged_any = false;
         for r in rects.iter().copied() {
-            match out.iter_mut().find(|o| o.intersects(r)) {
+            let mergeable = |o: &&mut egui::Rect| {
+                o.intersects(r) && max_waste.map_or(true, |w| merge_is_tight(**o, r, w))
+            };
+            match out.iter_mut().find(mergeable) {
                 Some(o) => {
                     *o = o.union(r);
                     merged_any = true;
@@ -499,14 +534,28 @@ mod shape_tests {
     }
 
     #[test]
-    fn overlapping_rects_coalesce() {
+    fn overlapping_rects_coalesce_when_tight() {
+        // Two runs of text on one line, overlapping by their padding.
         let shapes = vec![
             clipped(full_screen(), Shape::rect_filled(rect(0.0, 0.0, 100.0, 30.0), 0.0, Color32::GRAY)),
-            clipped(full_screen(), Shape::rect_filled(rect(50.0, 10.0, 100.0, 30.0), 0.0, Color32::GRAY)),
+            clipped(full_screen(), Shape::rect_filled(rect(98.0, 0.0, 100.0, 30.0), 0.0, Color32::GRAY)),
         ];
         let out = painted_pixel_rects(&shapes, 0.0);
         assert_eq!(out.len(), 1);
-        assert_eq!(out[0], rect(0.0, 0.0, 150.0, 40.0));
+        assert_eq!(out[0], rect(0.0, 0.0, 198.0, 30.0));
+    }
+
+    #[test]
+    fn menu_bar_and_dropdown_do_not_claim_the_corner() {
+        // Menu bar across the top, a dropdown hanging from its second item.
+        // One bounding box would paint the empty area beside the dropdown.
+        let shapes = vec![
+            clipped(full_screen(), Shape::rect_filled(rect(0.0, 0.0, 460.0, 32.0), 0.0, Color32::GRAY)),
+            clipped(full_screen(), Shape::rect_filled(rect(110.0, 30.0, 235.0, 245.0), 0.0, Color32::GRAY)),
+        ];
+        let out = painted_pixel_rects(&shapes, 0.0);
+        assert_eq!(out.len(), 2);
+        assert!(out.iter().all(|r| !r.contains(egui::pos2(400.0, 200.0))));
     }
 
     #[test]

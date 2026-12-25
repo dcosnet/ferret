@@ -17,7 +17,7 @@ See [QUICKSTART.md](QUICKSTART.md) for the 5-minute get-started guide and
 
 ## Code style
 
-- **Rust 2021 edition, MSRV 1.75.** No features requiring a newer compiler.
+- **Rust 2021 edition, MSRV 1.80.** No features requiring a newer compiler.
 - **`cargo fmt` before committing.** No manual formatting.
 - **`cargo clippy --release -- -D warnings` must be clean.** The CI lint
   script (`./scripts/build.sh --lint`) enforces this.

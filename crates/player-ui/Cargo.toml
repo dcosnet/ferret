@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
+rust-version.workspace = true
 description = "egui + wgpu overlay UI for ferret"
 
 [lib]
@@ -16,6 +17,7 @@ player-core = { workspace = true }
 mpv-bindings = { workspace = true }
 egui = { workspace = true }
 egui-wgpu = { workspace = true }
+ab_glyph = { workspace = true }
 wgpu = { workspace = true }
 winit = { workspace = true }
 raw-window-handle = { workspace = true }

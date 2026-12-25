@@ -13,6 +13,7 @@
 
 pub mod app;
 pub mod file_dialog;
+pub mod fonts;
 pub mod icons;
 pub mod renderer;
 pub mod theme;

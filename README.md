@@ -3,8 +3,8 @@
 **A modern, accuracy-first video player for Linux, written in Rust.**
 
 [![License: GPL-2.0](https://img.shields.io/badge/license-GPL--2.0-blue.svg)](LICENSE)
-[![Version](https://img.shields.io/badge/version-1.3.0-orange.svg)](#)
-[![Rust](https://img.shields.io/badge/rust-1.75%2B-orange.svg)](https://www.rust-lang.org)
+[![Version](https://img.shields.io/badge/version-1.4.0-orange.svg)](#)
+[![Rust](https://img.shields.io/badge/rust-1.80%2B-orange.svg)](https://www.rust-lang.org)
 
 ![ferret](./ferret-ss.png)
 
@@ -103,7 +103,9 @@ stutter because the engine has no knowledge of the UI.
 An X11 bounding shape is applied over exactly the rects egui painted, so
 pointer events over the video area (the "holes") fall through to the video
 window — enabling the drag-to-pan gesture and Ctrl+Wheel zoom — while the
-overlay still forwards them for hover/auto-show behavior.
+overlay still forwards them for hover/auto-show behavior. libmpv runs with
+`input-cursor=no`: otherwise its own child window selects the pointer events
+and none of them reach ferret.
 
 **X11 background pixel:** the video window's X11 background pixel is set to
 `#141416` via `XSetWindowBackground` before libmpv attaches. This prevents the
@@ -135,27 +137,43 @@ to avoid egui color-management warnings. Alpha mode is `Auto`.
 ### Speed Control
 
 - **Quick presets** — 0.50×, 1.00×, 1.50×, 2.00× (control bar buttons)
-- **Fine slider** — 0.25× to 4.0× (control bar slider)
-- **Keyboard** — `-` / `=` nudge by 0.25×
-- **Menu steps** — Playback → Speed offers ±0.25× steps only; no discrete
-  preset entries (the slider already covers the full range)
+- **Slider** — 0.25× to 25× on a log scale (control bar); click, drag, or
+  **scroll the mouse wheel over it**
+- **Steps** — wheel notches, `-` / `=` and Playback → Speed → Faster / Slower
+  move by 0.25× up to 4×, by 1× up to 10×, then by 2.5× up to 25×
+- **Normal Speed 1×** — Playback → Speed
 
 ### A/B Markers
 
-- **Set A / Set B** — drop markers at current playback position
+- **Set A / Set B** — drop markers at current playback position. A marker
+  placed past its partner swaps with it, so A always comes before B
 - **Marker pins** — drawn on the seek bar (red `#FF6464` for A, blue `#64B4FF` for B)
-- **A-B Loop** — loop between markers (mpv's `ab-loop-a` / `ab-loop-b`)
-- **Export A-B Loop Video** — renders the segment to a new file via ffmpeg
-- **Import/Export Markers** — save/load marker positions as `.txt` or `.json`
+- **A-B Loop** — placing the second marker starts the loop; the toggle stops
+  and restarts it **without losing the markers**. Turning it on while playing
+  outside A..B jumps to A
+- **Per file** — markers and the loop clear when another file starts
+- **Export A-B Clip** — renders the segment to a new file via ffmpeg
+- **Save / Load Markers** — marker positions as `.txt` or `.json`
 
-All marker controls live in the **Playback** menu (Loop and A-B Markers
-sections) and the control bar's marker buttons.
+All marker controls live in the **A-B Loop** menu (right of Playback) and the
+control bar's marker buttons.
 
 ### Random / Shuffle
 
-- **Modes** — Off / Same Folder / Whole Tree / Step-Aware (Playback → Random/Shuffle)
-- **Random Next** (`R`) — jump to a random entry per the current mode
-- **Cycle mode** (`S`, or the shuffle button in the control bar)
+- **Shuffle button / `S`** — cycles Off → **Standard** → Same Folder → Whole
+  Tree → Step-Aware → Off; the first click is Standard
+- **Standard** — shuffles the queue (mpv's own shuffle; Off restores the
+  order). With a single file queued it picks from that file's folder
+- **Same Folder** — files beside the current one
+- **Whole Tree** — every file below the folder current when the mode was
+  chosen; the root stays put when a pick lands in a subfolder
+- **Step-Aware** — first a random folder of that tree (any depth), then a
+  random file in it, so big folders do not crowd out small ones
+- **No repeats** — every candidate plays once before any repeats
+- **How it plays** — the folder modes queue their pick right after the
+  current entry: end of file and Next play it, Previous walks back
+- **Random Next** (`R`) — jump now (Standard when the mode is Off)
+- Hidden folders and symlinked folders are skipped; the walk stops 16 levels down
 
 ### Queue Sidebar
 
@@ -169,8 +187,18 @@ sections) and the control bar's marker buttons.
 ### Video Zoom / Pan
 
 - **Ctrl+Wheel** — zoom in/out on the video
-- **Drag the video** — pan while zoomed
-- **Video → Zoom / Pan** — menu steps + reset, with a live zoom/pan readout
+- **Drag the video** — click and drag to move it
+- **Ctrl+Arrow keys** — pan one step (5% of the window)
+- **Video → Zoom / Pan** — zoom steps, ◀ ▶ ▲ ▼ pan steps, reset, and a live
+  zoom/pan readout
+
+### Delete Current File
+
+- **Trash button** (control bar, right of the queue button) or `Del`
+- Asks first, then moves the playing file to the desktop Trash
+  (`~/.local/share/Trash`, restorable), drops it from the queue and plays the
+  next entry; with a random folder mode on, the next random pick
+- Local files only
 
 ### File Menu
 
@@ -190,8 +218,13 @@ sections) and the control bar's marker buttons.
 
 ### Audio Tracks
 
+- **English by default** — audio track auto-selection always prefers English
+  (`alang=en,eng`), regardless of the system locale or the container's own
+  "default"-flagged track. Every newly loaded file starts from English again.
 - **Track selection** — dropdown with all embedded audio tracks
-- **Auto** — let mpv pick the default track
+- **Auto** — drop back to the default (English-preferred) selection
+- **Manual picks are per-file** — choosing another language applies to the
+  current file only; the next file loads with English audio again
 - **Labels** — `1: eng [default]`, `2: Commentary`, etc.
 
 ### Video Transforms
@@ -231,7 +264,7 @@ browser supports:
 
 ### Prerequisites
 
-- **Rust** 1.75+ (install via [rustup](https://rustup.rs))
+- **Rust** 1.80+ (from your distribution's packages)
 - **libmpv** 2.x (provided by `setup-libmpv.sh`)
 - **libclang** (for bindgen; provided by `setup-libmpv.sh`)
 - **ffmpeg** (for A-B loop video export; optional)
@@ -316,17 +349,19 @@ the shortcut in parentheses (e.g. `Play / Pause  (Space)`).
 | ← / → | Seek -5s / +5s (keyframes) | Playback → Seek |
 | ↑ / ↓ | Volume +5% / -5% | Playback → Volume |
 | , / . | Frame-step back / forward | Playback → Seek, ◀| / |▶ buttons |
-| [ / ] | Set A / B marker | Playback → A-B Markers, A/B buttons |
-| \\ | Clear markers | Playback → A-B Markers |
+| [ / ] | Set A / B marker | A-B Loop menu, A/B buttons |
+| \\ | Clear markers | A-B Loop menu |
 | L | Cycle loop mode (off/file/list) | Playback → Loop, ⟳ button |
-| - / = | Speed -0.25× / +0.25× | Playback → Speed, slider |
+| - / = | Speed one step slower / faster (up to 25×) | Playback → Speed, slider + wheel |
 | N / P | Playlist next / previous | Playback → Playlist, ⏭/⏮ buttons |
 | R | Random next | Playback → Random/Shuffle, 🔀 button |
-| S | Cycle random mode (off/folder/tree/step) | Playback → Random/Shuffle, 🔀 button |
+| S | Cycle random mode (off/standard/folder/tree/step) | Playback → Random/Shuffle, 🔀 button |
+| Ctrl+← → ↑ ↓ | Pan the video | Video → Zoom / Pan |
+| Del | Delete the playing file (asks; moves it to the Trash) | 🗑 button |
 | V | Toggle subtitle visibility | Subtitles menu |
 
 **Mouse gestures:** Ctrl+Wheel zooms the video in/out; dragging the video
-pans while zoomed. The plain wheel is currently unused.
+pans it; the wheel over the speed slider changes speed.
 
 ---
 
@@ -365,26 +400,31 @@ dialog, or panel is open, nothing auto-hides.
 | Toggle Mute | M | Volume |
 | Off / Loop File / Loop Playlist | — | Loop |
 | Cycle Loop Mode | L | Loop |
-| A-B Loop (toggle) | — | Loop |
-| Set A Marker | `[` | A-B Markers |
-| Set B Marker | `]` | A-B Markers |
-| Clear Markers | `\\` | A-B Markers |
-| Export A-B Loop Video... | — | A-B Markers |
-| Import Markers... | — | A-B Markers |
-| Off / Same Folder / Whole Tree / Step-Aware | — | Random / Shuffle |
+| Off / Standard / Same Folder / Whole Tree / Step-Aware | — | Random / Shuffle |
 | Random Next | R | Random / Shuffle |
 | Cycle Random Mode | S | Random / Shuffle |
-| Speed Up +0.25× | = | Speed |
-| Speed Down -0.25× | - | Speed |
+| Faster | = | Speed |
+| Slower | - | Speed |
+| Normal Speed 1× | — | Speed |
 
-The Speed section intentionally has no discrete preset entries — the
-control-bar slider covers the full 0.25×–4× range continuously.
+### A-B Loop menu
+
+| Item | Shortcut | Section |
+|------|----------|---------|
+| Loop A→B: On / Off | — | (enabled once A and B are set) |
+| Set A Here | `[` | Markers |
+| Set B Here | `]` | Markers |
+| Clear Markers | `\\` | Markers |
+| Export A-B Clip... | — | Files |
+| Save Markers (.txt)... / (.json)... | — | Files |
+| Load Markers... | — | Files |
 
 ### Audio menu
 
 Appears only when the loaded file has audio tracks.
 
-- **Auto** — let mpv pick the default track
+- **Auto** — default selection; prefers English (`alang=en,eng`), falls back
+  to the container's default-flagged track when no English track exists
 - **List of embedded audio tracks** — `1: eng [default]`, `2: Commentary`, etc.
 
 ### Subtitles menu
@@ -580,8 +620,21 @@ All options are code-defined in `EngineOptions::default()`:
 | `wid` | `None` | Set at runtime from video window XID |
 | `vo` | `"gpu"` | Video output driver |
 | `loop_mode` | `Off` | Initial loop mode |
+| `alang` | `"en,eng"` | Preferred audio languages — English always, by design |
 
 There is no config file yet (planned for a future release).
+
+### Title / text rendering
+
+Media titles render with full Unicode coverage. egui alone ships only
+Latin/Greek/Cyrillic/emoji fonts — any other script (CJK, Arabic, Thai, …)
+would rasterize as missing-glyph squares. At startup ferret scans the
+standard Linux font directories and installs a small set of system fonts
+(Noto Sans CJK / WenQuanYi, DejaVu Sans, Noto per-script fonts, ...) as
+last-resort fallbacks, so titles in any script render with real glyphs.
+Titles are also sanitized: broken-encoding tag text (U+FFFD), control
+characters, and stray newlines never reach the title strip — when a
+container tag is garbage, the file name is shown instead.
 
 ---
 
@@ -626,6 +679,33 @@ There is no config file yet (planned for a future release).
   instead of a silent black window
 - Version now single-sourced from `Cargo.toml` (Help menu, About panel,
   `ferret --version`)
+
+### Done (v1.3.1)
+
+- Title glyph fix — system-font fallbacks (CJK, Arabic, Thai, Devanagari,
+  symbols) installed into egui at startup; media titles in any script render
+  with real glyphs instead of missing-glyph squares
+- Title hygiene — broken-encoding tags fall back to the file name; control
+  characters and newlines are stripped; long multi-byte titles truncate
+  safely (the old byte-slice could panic and abort the app)
+- Audio defaults to English on every file load (`alang=en,eng`); the Audio
+  menu / dropdown remains a per-file manual override
+
+### Done (v1.4.0)
+
+- Delete the playing file: trash button and `Del`, with confirmation; moves
+  it to the Trash and plays the next entry
+- Random: Standard mode, first on the shuffle button; folder modes keep their
+  tree root, never repeat before a round ends, play automatically at end of
+  file, keep the queue intact on Random Next, Step-Aware covers
+  every depth
+- A-B loop: own menu right of Playback; loop toggle keeps markers; markers
+  ordered A before B; no hidden loop on the next file; marker save reachable
+- Speed up to 25×, wheel over the slider, coarser steps above 4×
+- Pan: drag works (libmpv leaves pointer events to ferret), Ctrl+arrows,
+  menu pan steps
+- Audio track selection kept when mpv reports `aid=auto`
+- Menus leave the video visible beside the dropdown
 
 ### Planned
 

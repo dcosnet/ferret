@@ -50,11 +50,15 @@ pub struct EngineOptions {
     pub loop_mode: LoopMode,
 
     /// Preferred audio languages for track auto-selection (mpv `alang`), as a
-    /// comma-separated list of ISO language codes (e.g. "en", "en,fr").
-    /// When set, mpv prefers these languages over the container's
-    /// "default"-flagged track — the default comes from the system locale
-    /// environment instead of the video's own metadata. `None` leaves mpv's
-    /// default behavior (container default flag first).
+    /// comma-separated list of ISO language codes.
+    ///
+    /// Default: **English, always** — regardless of the system locale and of
+    /// the container's own "default"-flagged track. The user can still pick
+    /// any track manually via the Audio menu / control-bar dropdown; manual
+    /// selection applies to the current file, and every newly loaded file
+    /// starts from this preference again. "en,eng" covers both the ISO
+    /// 639-1 and 639-2 spellings containers use. mpv falls back to the
+    /// container default when no track matches.
     pub alang: Option<String>,
 }
 
@@ -74,9 +78,9 @@ impl Default for EngineOptions {
             // the GPU/GL path fails on exotic setups.
             vo: "gpu,xv,x11".to_string(),
             loop_mode: LoopMode::Off,
-            // Default the audio language to the system environment's locale,
-            // NOT the video container's "default" flag.
-            alang: system_locale_alang(),
+            // Audio defaults to English on every file load. See the field
+            // docs — the dropdown remains a per-file manual override.
+            alang: Some("en,eng".to_string()),
         }
     }
 }
@@ -103,8 +107,13 @@ impl EngineOptions {
         v.push(("osc", "no".into()));                  // we render our own UI
         v.push(("cursor-autohide", "no".into()));     // we handle cursor hiding in UI
         v.push(("input-vo-keyboard", "no".into()));   // we feed keys ourselves
+        // mpv draws into its own child window. With input-cursor on, that
+        // window selects button and motion events, so X never delivers clicks,
+        // wheel or pointer motion over the video to our window: pan-drag,
+        // Ctrl+wheel zoom and bar auto-show all go dead.
+        v.push(("input-cursor", "no".into()));
         v.push(("vo", self.vo.clone()));
-        // Initial loop mode. `loop-file=inf` is the canonical form. We push
+        // Initial loop mode. `loop-file=inf` is the standard form. We push
         // both `loop-file` and `loop-playlist`; mpv honors each at its own
         // scope (current file vs entire playlist). Table-driven so the three
         // modes share one source of truth.
@@ -120,8 +129,8 @@ impl EngineOptions {
             .expect("LoopMode is exhaustive over LOOP_TABLE");
         v.push(("loop-file", file_v.into()));
         v.push(("loop-playlist", list_v.into()));
-        // Audio language preference: system-locale derived (see
-        // `system_locale_alang`). mpv falls back to the container default
+        // Audio language preference (English unless the caller set another;
+        // see `EngineOptions::default`). mpv takes the container default
         // when no track matches any listed language.
         if let Some(alang) = &self.alang {
             v.push(("alang", alang.clone()));
@@ -143,7 +152,10 @@ impl EngineOptions {
 ///
 /// Returns `None` when nothing usable is set (mpv then falls back to its own
 /// defaults).
-fn system_locale_alang() -> Option<String> {
+///
+/// The default audio language is English (see `EngineOptions::default`), not
+/// this; it serves callers that want the locale's languages instead.
+pub fn system_locale_alang() -> Option<String> {
     let mut langs: Vec<String> = Vec::new();
 
     // LANGUAGE is an ordered, colon-separated list (GNU gettext convention).
@@ -196,5 +208,23 @@ mod tests {
         assert_eq!(one("POSIX").as_deref(), None);
         assert_eq!(one("").as_deref(), None);
         assert_eq!(one("en").as_deref(), Some("en"));
+    }
+
+    #[test]
+    fn audio_defaults_to_english_regardless_of_locale() {
+        // English always — never the system locale, never the container's
+        // "default"-flagged track.
+        assert_eq!(super::EngineOptions::default().alang.as_deref(), Some("en,eng"));
+    }
+
+    #[test]
+    fn alang_is_passed_to_mpv() {
+        let opts = super::EngineOptions::default();
+        let pairs = opts.to_mpv_options();
+        assert!(
+            pairs.iter().any(|(k, v)| *k == "alang" && v == "en,eng"),
+            "expected alang=en,eng in {:?}",
+            pairs
+        );
     }
 }

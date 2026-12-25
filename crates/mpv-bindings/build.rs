@@ -37,7 +37,7 @@ fn main() {
         println!("cargo:rustc-link-arg=-Wl,-rpath,{}", first.display());
     }
 
-    // Find the canonical client.h — it #includes the other public headers.
+    // Find the main client.h — it #includes the other public headers.
     let client_h = mpv
         .include_paths
         .iter()

@@ -7,75 +7,108 @@ use serde::{Deserialize, Serialize};
 // ---- Random / shuffle mode ----------------------------------------------
 
 /// Describes how the random/shuffle feature selects the next file.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub enum RandomMode {
     /// Shuffle is disabled; normal sequential playback.
+    #[default]
     Off,
+    /// Standard shuffle: plays the queue in random order. With nothing else
+    /// queued it picks from the current file's folder.
+    Standard,
     /// Randomly pick from media files in the **same directory** as the
     /// currently playing file.
     SameFolder,
-    /// Randomly pick from media files in the **entire folder tree** rooted at
-    /// the current file's parent directory (recursive descent).
+    /// Randomly pick from media files in the **entire folder tree** below the
+    /// folder that was current when the mode was chosen.
     WholeTree,
-    /// Two-level random: first uniformly pick a subdirectory that contains
-    /// media files, then uniformly pick a file within it.  This avoids the
-    /// VLC bug where selecting a subfolder always plays the same first file.
+    /// Two-level random over that tree: first uniformly pick a folder that
+    /// holds media, then a file within it, so a folder with many files does
+    /// not crowd out the rest (and a folder never always starts at its first
+    /// file).
     StepAware,
 }
 
+/// Mode, menu label, status-bar label. Order is the cycle order of the
+/// shuffle button and the `S` key: the first click from Off is Standard.
+const RANDOM_MODES: [(RandomMode, &str, &str); 5] = [
+    (RandomMode::Off, "Off", "rand:off"),
+    (RandomMode::Standard, "Standard", "rand:std"),
+    (RandomMode::SameFolder, "Same Folder", "rand:folder"),
+    (RandomMode::WholeTree, "Whole Tree", "rand:tree"),
+    (RandomMode::StepAware, "Step-Aware", "rand:step"),
+];
+
 impl RandomMode {
-    /// Cycle through modes: Off → SameFolder → WholeTree → StepAware → Off.
-    pub fn cycle(self) -> Self {
-        const ORDER: [RandomMode; 4] = [
-            RandomMode::Off,
-            RandomMode::SameFolder,
-            RandomMode::WholeTree,
-            RandomMode::StepAware,
-        ];
-        let idx = ORDER
-            .iter()
-            .position(|m| *m == self)
-            .expect("RandomMode is exhaustive over ORDER");
-        ORDER[(idx + 1) % ORDER.len()]
+    /// Every mode in cycle order.
+    pub fn all() -> impl Iterator<Item = RandomMode> {
+        RANDOM_MODES.iter().map(|(m, _, _)| *m)
     }
 
-    /// Human-readable label for menus.
-    pub fn label(self) -> &'static str {
-        const TABLE: [(RandomMode, &str); 4] = [
-            (RandomMode::Off,       "Random: Off"),
-            (RandomMode::SameFolder, "Random: Same Folder"),
-            (RandomMode::WholeTree,  "Random: Whole Tree"),
-            (RandomMode::StepAware, "Random: Step-Aware"),
-        ];
-        TABLE
+    fn row(self) -> (RandomMode, &'static str, &'static str) {
+        RANDOM_MODES
             .iter()
             .copied()
-            .find(|(m, _)| *m == self)
-            .map(|(_, l)| l)
-            .expect("RandomMode is exhaustive over TABLE")
+            .find(|(m, _, _)| *m == self)
+            .expect("RandomMode is exhaustive over RANDOM_MODES")
+    }
+
+    /// Next mode: Off → Standard → Same Folder → Whole Tree → Step-Aware → Off.
+    pub fn cycle(self) -> Self {
+        let idx = RANDOM_MODES
+            .iter()
+            .position(|(m, _, _)| *m == self)
+            .expect("RandomMode is exhaustive over RANDOM_MODES");
+        RANDOM_MODES[(idx + 1) % RANDOM_MODES.len()].0
+    }
+
+    /// Short name for menus ("Same Folder").
+    pub fn name(self) -> &'static str {
+        self.row().1
+    }
+
+    /// Human-readable label ("Random: Same Folder").
+    pub fn label(self) -> String {
+        format!("Random: {}", self.name())
     }
 
     /// Short label for the status bar.
     pub fn short_label(self) -> &'static str {
-        const TABLE: [(RandomMode, &str); 4] = [
-            (RandomMode::Off,       "rand:off"),
-            (RandomMode::SameFolder, "rand:folder"),
-            (RandomMode::WholeTree,  "rand:tree"),
-            (RandomMode::StepAware, "rand:step"),
-        ];
-        TABLE
-            .iter()
-            .copied()
-            .find(|(m, _)| *m == self)
-            .map(|(_, l)| l)
-            .expect("RandomMode is exhaustive over TABLE")
+        self.row().2
+    }
+
+    /// True for the modes that pick files from disk rather than the queue.
+    pub fn scans_folders(self) -> bool {
+        matches!(self, RandomMode::SameFolder | RandomMode::WholeTree | RandomMode::StepAware)
     }
 }
 
-impl Default for RandomMode {
-    fn default() -> Self {
-        RandomMode::Off
-    }
+// ---- Playback speed ------------------------------------------------------
+
+/// Slowest playback speed offered by the controls.
+pub const SPEED_MIN: f32 = 0.25;
+/// Fastest playback speed offered by the controls.
+pub const SPEED_MAX: f32 = 25.0;
+
+/// Step size by speed band: (band starts at, step). Fine steps where small
+/// changes matter, coarse ones on the way up to 25×.
+const SPEED_BANDS: [(f32, f32); 3] = [(0.0, 0.25), (4.0, 1.0), (10.0, 2.5)];
+
+/// The next speed one wheel notch or key press up (`up`) or down from
+/// `speed`, snapped to the band's grid and clamped to SPEED_MIN..=SPEED_MAX.
+pub fn speed_step(speed: f32, up: bool) -> f32 {
+    // Pick the band on the side we move into, so 4.0 down is 3.75, not 3.0.
+    let probe = if up { speed + 1e-3 } else { speed - 1e-3 };
+    let step = SPEED_BANDS
+        .iter()
+        .rev()
+        .find(|(start, _)| probe >= *start)
+        .map_or(SPEED_BANDS[0].1, |(_, step)| *step);
+    let snapped = if up {
+        ((speed + 1e-3) / step).floor() * step + step
+    } else {
+        ((speed - 1e-3) / step).ceil() * step - step
+    };
+    snapped.clamp(SPEED_MIN, SPEED_MAX)
 }
 
 // ---- Magic dialog-request strings --------------------------------------------
@@ -319,8 +352,15 @@ pub enum Cmd {
     /// the next random file is selected (same folder, whole tree, step-aware).
     SetRandomMode(RandomMode),
 
-    /// Pick a random file according to the current `random_mode` and load it.
+    /// Play a random file according to the current `random_mode` (Standard
+    /// when the mode is Off).
     RandomNext,
+
+    /// Move the file at `path` to the desktop Trash, if it is the file playing
+    /// now. Playback moves on to the next queue entry first (or stops when
+    /// there is none) and the entry leaves the queue. The UI asks for
+    /// confirmation before sending this.
+    DeleteCurrentFile { path: String },
 
     // ---- Lifecycle -----------------------------------------------------
 
@@ -337,15 +377,14 @@ pub struct LoadOptions {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Default)]
 pub enum LoadModeKind {
+    #[default]
     Replace,
     Append,
     AppendPlay,
 }
 
-impl Default for LoadModeKind {
-    fn default() -> Self { LoadModeKind::Replace }
-}
 
 impl LoadModeKind {
     /// Map to the underlying mpv load mode. Single source of truth: the
@@ -474,6 +513,9 @@ pub fn clamp_video_zoom(v: f32) -> f32 {
     v.clamp(VIDEO_ZOOM_RANGE.0, VIDEO_ZOOM_RANGE.1)
 }
 
+/// Pan distance of one Ctrl+arrow press or menu step, in screen fractions.
+pub const VIDEO_PAN_STEP: f32 = 0.05;
+
 /// Clamp a pan axis value into ±[`VIDEO_PAN_LIMIT`].
 pub fn clamp_video_pan(v: f32) -> f32 {
     v.clamp(-VIDEO_PAN_LIMIT, VIDEO_PAN_LIMIT)
@@ -529,5 +571,41 @@ mod zoom_pan_tests {
         assert_eq!(clamp_video_pan(-3.0), -VIDEO_PAN_LIMIT);
         assert_eq!(clamp_video_pan(0.25), 0.25);
         assert_eq!(clamp_video_pan(0.0), 0.0);
+    }
+
+    #[test]
+    fn speed_steps_reach_25x_and_stay_on_the_grid() {
+        use super::{speed_step, SPEED_MAX, SPEED_MIN};
+        assert_eq!(speed_step(1.0, true), 1.25);
+        assert_eq!(speed_step(3.75, true), 4.0);
+        assert_eq!(speed_step(4.0, true), 5.0);
+        assert_eq!(speed_step(4.0, false), 3.75);
+        assert_eq!(speed_step(10.0, true), 12.5);
+        assert_eq!(speed_step(12.5, false), 10.0);
+        assert_eq!(speed_step(1.1, true), 1.25);
+        assert_eq!(speed_step(SPEED_MAX, true), SPEED_MAX);
+        assert_eq!(speed_step(SPEED_MIN, false), SPEED_MIN);
+        let mut s = 1.0;
+        let mut presses = 0;
+        while s < SPEED_MAX {
+            s = speed_step(s, true);
+            presses += 1;
+        }
+        assert_eq!(s, 25.0);
+        assert!(presses < 30, "1x to 25x takes {presses} notches");
+    }
+
+    #[test]
+    fn random_cycle_starts_with_standard_and_visits_every_mode() {
+        use super::RandomMode;
+        assert_eq!(RandomMode::Off.cycle(), RandomMode::Standard);
+        let mut m = RandomMode::Off;
+        let mut seen = Vec::new();
+        for _ in 0..5 {
+            m = m.cycle();
+            seen.push(m);
+        }
+        assert_eq!(seen.last(), Some(&RandomMode::Off));
+        assert_eq!(seen.len(), RandomMode::all().count());
     }
 }

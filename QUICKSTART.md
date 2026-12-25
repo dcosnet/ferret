@@ -9,18 +9,13 @@ playing your first video. For full documentation, see [README.md](README.md).
 
 ## 1. Install Rust
 
-ferret requires Rust 1.75 or later. Install via [rustup](https://rustup.rs):
+ferret requires Rust 1.80 or later. Install it from your distribution:
 
 ```bash
-curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
-source "$HOME/.cargo/env"
-rustc --version  # should print 1.75.0 or higher
-```
-
-If you already have Rust, update to the latest stable:
-
-```bash
-rustup update stable
+sudo cast rust            # OscillateOS / Source Mage
+sudo apt install cargo    # Debian / Ubuntu
+sudo pacman -S rust       # Arch
+rustc --version           # should print 1.80.0 or higher
 ```
 
 ---
@@ -108,7 +103,7 @@ sudo apt install ffmpeg
 sudo dnf install ffmpeg
 ```
 
-ffmpeg is only needed for **Playback → Export A-B Loop Video...**. If you
+ffmpeg is only needed for **A-B Loop → Export A-B Clip...**. If you
 don't plan to use that feature, you can skip it.
 
 File dialogs are built into the UI — no zenity, kdialog, or rfd required.
@@ -163,7 +158,7 @@ A/B markers:
 2. Press `[` to set marker A.
 3. Play to the end of the segment.
 4. Press `]` to set marker B.
-5. Click **Playback → Export A-B Loop Video...**
+5. Press `]` again to confirm the loop runs, then click **A-B Loop → Export A-B Clip...**
 6. The in-UI file browser opens — pick where to save the clip.
 7. ffmpeg runs in the background and renders the segment.
 

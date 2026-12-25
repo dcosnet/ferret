@@ -30,11 +30,12 @@ fi
 # shellcheck disable=SC1091
 source "$PREFIX/env.sh"
 
-# Step 3: ensure rust toolchain.
+# Step 3: require a Rust toolchain (1.80+). Install it from the
+# distribution's packages; this script never downloads toolchains.
 if ! command -v cargo >/dev/null 2>&1; then
-    echo "==> cargo not found; installing rustup..."
-    curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable
-    source "$HOME/.cargo/env"
+    echo "!! cargo not found. Install Rust 1.80 or newer from your distribution" >&2
+    echo "!! (e.g. 'cast rust', 'apt install cargo', 'pacman -S rust')." >&2
+    exit 1
 fi
 
 # Step 4: parse flags.

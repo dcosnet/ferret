@@ -31,6 +31,7 @@ pub mod event;
 pub mod state;
 pub mod error;
 pub mod options;
+pub mod random;
 
 pub use cmd::{
     Cmd, LoadOptions, LoopMode, MarkerExportFormat, RandomMode,

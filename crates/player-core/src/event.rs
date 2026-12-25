@@ -62,6 +62,9 @@ pub enum EngineEvent {
     /// libmpv reported an error (e.g. codec init failed, decode error).
     Error { message: String },
 
+    /// Something the user asked for finished (e.g. a file moved to Trash).
+    Notice { message: String },
+
     /// A log message from libmpv (level >= threshold).
     Log { prefix: String, level: String, text: String },
 

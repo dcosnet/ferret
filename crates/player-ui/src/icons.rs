@@ -499,3 +499,29 @@ pub fn queue(painter: &Painter, rect: Rect, color: Color32) {
         );
     }
 }
+
+/// Trash can: lid with handle over a tapered body with two ribs.
+pub fn trash(painter: &Painter, rect: Rect, color: Color32) {
+    let size = rect.height().min(rect.width()) * 0.62;
+    let c = rect.center();
+    let stroke = Stroke::new(size * 0.1, color);
+    let lid_y = c.y - size * 0.32;
+    // Lid and handle.
+    painter.line_segment([Pos2::new(c.x - size * 0.42, lid_y), Pos2::new(c.x + size * 0.42, lid_y)], stroke);
+    painter.line_segment([Pos2::new(c.x - size * 0.12, lid_y - size * 0.12), Pos2::new(c.x + size * 0.12, lid_y - size * 0.12)], stroke);
+    // Body: slightly narrower at the bottom.
+    let top = lid_y + size * 0.1;
+    let bottom = c.y + size * 0.48;
+    let (tl, tr) = (c.x - size * 0.32, c.x + size * 0.32);
+    let (bl, br) = (c.x - size * 0.25, c.x + size * 0.25);
+    painter.line_segment([Pos2::new(tl, top), Pos2::new(bl, bottom)], stroke);
+    painter.line_segment([Pos2::new(tr, top), Pos2::new(br, bottom)], stroke);
+    painter.line_segment([Pos2::new(bl, bottom), Pos2::new(br, bottom)], stroke);
+    // Ribs.
+    for dx in [-0.1_f32, 0.1] {
+        painter.line_segment(
+            [Pos2::new(c.x + dx * size, top + size * 0.12), Pos2::new(c.x + dx * size * 0.8, bottom - size * 0.12)],
+            Stroke::new(size * 0.07, color),
+        );
+    }
+}

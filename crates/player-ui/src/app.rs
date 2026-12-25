@@ -34,7 +34,8 @@ use egui::{Color32, Context, Layout, Ui, Vec2};
 
 use player_core::event::EngineEvent;
 use player_core::state::PlaybackState;
-use player_core::{Cmd, LoopMode, RandomMode};
+use player_core::cmd::{speed_step, SPEED_MAX, SPEED_MIN, VIDEO_PAN_STEP};
+use player_core::{Cmd, LoopMode, MarkerExportFormat, RandomMode};
 
 use crate::icons;
 use crate::theme::Theme;
@@ -101,6 +102,8 @@ pub struct OverlayApp {
     /// and per-entry removal. Drawn like the About panel: persistent,
     /// independent of the auto-hiding bars.
     pub queue_visible: bool,
+    /// File waiting for the user to confirm its deletion.
+    pub confirm_delete: Option<String>,
 
     /// Active position-edit in the queue sidebar: (row index, text buffer).
     /// While Some, that row's position number renders as a `TextEdit`;
@@ -161,6 +164,7 @@ impl OverlayApp {
             pending_events: Vec::new(),
             about_visible: false,
             queue_visible: false,
+            confirm_delete: None,
             queue_edit: None,
             queue_edit_focus: false,
             queue_drag_from: None,
@@ -207,6 +211,11 @@ impl OverlayApp {
                 EngineEvent::Error { message } => {
                     self.error_msg = Some(message);
                     self.error_expiry = Some(Instant::now() + std::time::Duration::from_secs(5));
+                    self.visible = true;
+                    self.last_mouse_move = Instant::now();
+                }
+                EngineEvent::Notice { message } => {
+                    self.show_info(message);
                     self.visible = true;
                     self.last_mouse_move = Instant::now();
                 }
@@ -267,6 +276,7 @@ impl OverlayApp {
             || self.info_msg.is_some()
             || self.file_dialog.is_some()
             || self.about_visible
+            || self.confirm_delete.is_some()
             || self.menu_popup_open;
         if sticky {
             self.visible = true;
@@ -301,6 +311,15 @@ impl OverlayApp {
     }
 
     /// Show a transient info toast (e.g. "Markers exported to ...").
+    /// Ask before deleting the playing file (delete button, Del key).
+    pub fn request_delete_current(&mut self) {
+        if let Some(path) = self.state.path.clone() {
+            self.confirm_delete = Some(path);
+            self.visible = true;
+            self.last_mouse_move = Instant::now();
+        }
+    }
+
     pub fn show_info(&mut self, msg: impl Into<String>) {
         self.info_msg = Some(msg.into());
         self.info_expiry = Some(Instant::now() + std::time::Duration::from_secs(4));
@@ -376,13 +395,10 @@ impl OverlayApp {
         let win_h = self.window_size.y;
 
         // ----- Title strip (top center, only when there's a file loaded) -----
-        if let Some(title) = self.state.title.clone().or(self.state.path.clone()) {
-            let title_short = if title.len() > 80 {
-                format!("{}…", &title[..77])
-            } else {
-                title.clone()
-            };
-            let title_w = (title_short.len() as f32 * 7.5).min(win_w - 80.0).max(200.0);
+        if let Some(title) = self.state.title.clone().or_else(|| self.state.path.clone()) {
+            let title_short = shorten_for_title_strip(&title, 78);
+            let title_w =
+                (display_columns(&title_short) * 7.5).min(win_w - 80.0).max(200.0);
             egui::Area::new(egui::Id::new("ferret_title_strip"))
                 .fixed_pos(egui::pos2((win_w - title_w) / 2.0, 12.0))
                 .order(egui::Order::Foreground)
@@ -433,6 +449,40 @@ impl OverlayApp {
                     self.draw_controls(ui);
                 });
             });
+
+        // ----- Delete confirmation -----
+        if let Some(path) = self.confirm_delete.clone() {
+            let name = std::path::Path::new(&path)
+                .file_name()
+                .map_or_else(|| path.clone(), |n| n.to_string_lossy().into_owned());
+            let mut answer: Option<bool> = None;
+            egui::Window::new("Delete file?")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+                .order(egui::Order::Foreground)
+                .show(ctx, |ui| {
+                    ui.label(egui::RichText::new(&name).strong());
+                    ui.label("This file moves to the Trash; the next queue entry starts playing.");
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("Move to Trash").clicked() {
+                            answer = Some(true);
+                        }
+                        if ui.button("Cancel").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                            answer = Some(false);
+                        }
+                    });
+                });
+            match answer {
+                Some(true) => {
+                    self.confirm_delete = None;
+                    self.send(Cmd::DeleteCurrentFile { path });
+                }
+                Some(false) => self.confirm_delete = None,
+                None => {}
+            }
+        }
 
         // ----- Error toast (top center) -----
         if let Some(msg) = self.error_msg.clone() {
@@ -525,6 +575,8 @@ impl OverlayApp {
         let video_flip_h = self.state.video_flip_h;
         let video_flip_v = self.state.video_flip_v;
         let video_zoom = self.state.video_zoom;
+        let marker_a = self.state.marker_a;
+        let marker_b = self.state.marker_b;
         let video_pan_x = self.state.video_pan_x;
         let video_pan_y = self.state.video_pan_y;
         let about_visible = self.about_visible;
@@ -714,39 +766,6 @@ impl OverlayApp {
                                         pending_cmds.push(Cmd::SetLoopMode(loop_mode.cycle()));
                                         ui.close_menu();
                                     }
-                                    if ui.selectable_label(marker_loop, "A-B Loop").clicked() {
-                                        pending_cmds.push(Cmd::ToggleMarkerLoop);
-                                        ui.close_menu();
-                                    }
-
-                                    ui.separator();
-
-                                    ui.label(
-                                        egui::RichText::new("A-B Markers")
-                                            .color(fg_dim).size(10.0).strong(),
-                                    );
-                                    ui.add_space(2.0);
-                                    if ui.button("Set A Marker  ([)").clicked() {
-                                        pending_cmds.push(Cmd::SetMarkerA);
-                                        ui.close_menu();
-                                    }
-                                    if ui.button("Set B Marker  (])").clicked() {
-                                        pending_cmds.push(Cmd::SetMarkerB);
-                                        ui.close_menu();
-                                    }
-                                    if ui.button("Clear Markers  (\\)").clicked() {
-                                        pending_cmds.push(Cmd::ClearMarkers);
-                                        ui.close_menu();
-                                    }
-                                    if ui.button("Export A-B Loop Video...").clicked() {
-                                        pending_dialog = Some(crate::file_dialog::FileDialogKind::ExportVideo);
-                                        ui.close_menu();
-                                    }
-                                    if ui.button("Import Markers...").clicked() {
-                                        pending_dialog = Some(crate::file_dialog::FileDialogKind::ImportMarkers);
-                                        ui.close_menu();
-                                    }
-
                                     ui.separator();
 
                                     ui.label(
@@ -754,16 +773,10 @@ impl OverlayApp {
                                             .color(fg_dim).size(10.0).strong(),
                                     );
                                     ui.add_space(2.0);
-                                    let random_modes = [
-                                        ("Off", RandomMode::Off),
-                                        ("Same Folder", RandomMode::SameFolder),
-                                        ("Whole Tree", RandomMode::WholeTree),
-                                        ("Step-Aware", RandomMode::StepAware),
-                                    ];
                                     let random_mode = self.state.random_mode;
-                                    for (label, mode) in random_modes {
+                                    for mode in RandomMode::all() {
                                         let checked = random_mode == mode;
-                                        if ui.selectable_label(checked, label).clicked() {
+                                        if ui.selectable_label(checked, mode.name()).clicked() {
                                             pending_cmds.push(Cmd::SetRandomMode(mode));
                                             ui.close_menu();
                                         }
@@ -784,20 +797,99 @@ impl OverlayApp {
                                             .color(fg_dim).size(10.0).strong(),
                                     );
                                     ui.add_space(2.0);
-                                    // No discrete preset entries here — the
-                                    // control-bar slider (0.25×–4×) plus these
-                                    // up/down steps cover the whole range.
-                                    if ui.button("Speed Up +0.25×  (=)").clicked() {
-                                        pending_cmds.push(Cmd::SetSpeed((speed + 0.25).min(4.0)));
+                                    // The control-bar slider (0.25×–25×, mouse
+                                    // wheel over it steps) plus these steps
+                                    // cover the whole range.
+                                    if ui.button("Faster  (=)").clicked() {
+                                        pending_cmds.push(Cmd::SetSpeed(speed_step(speed, true)));
                                         ui.close_menu();
                                     }
-                                    if ui.button("Speed Down -0.25×  (-)").clicked() {
-                                        pending_cmds.push(Cmd::SetSpeed((speed - 0.25).max(0.25)));
+                                    if ui.button("Slower  (-)").clicked() {
+                                        pending_cmds.push(Cmd::SetSpeed(speed_step(speed, false)));
+                                        ui.close_menu();
+                                    }
+                                    if ui.button("Normal Speed 1×").clicked() {
+                                        pending_cmds.push(Cmd::SetSpeed(1.0));
                                         ui.close_menu();
                                     }
                                 },
                             );
                             if playback_resp.inner.is_some() {
+                                menu_open = true;
+                            }
+
+                            // ---- A-B Loop menu ----
+                            let ab_resp = ui.menu_button(
+                                egui::RichText::new("A-B Loop").color(fg).size(13.0),
+                                |ui| {
+                                    ui.set_min_width(220.0);
+                                    ui.style_mut().visuals.override_text_color = Some(fg);
+
+                                    let both_set = marker_a.is_some() && marker_b.is_some();
+                                    let loop_label = if marker_loop { "Loop A→B: On" } else { "Loop A→B: Off" };
+                                    if ui
+                                        .add_enabled(both_set, egui::SelectableLabel::new(marker_loop, loop_label))
+                                        .on_disabled_hover_text("Set both A and B first")
+                                        .clicked()
+                                    {
+                                        pending_cmds.push(Cmd::ToggleMarkerLoop);
+                                        ui.close_menu();
+                                    }
+                                    ui.label(
+                                        egui::RichText::new(format!(
+                                            "A {}  ·  B {}",
+                                            marker_a.map(format_time).unwrap_or_else(|| "--:--".into()),
+                                            marker_b.map(format_time).unwrap_or_else(|| "--:--".into()),
+                                        ))
+                                        .color(fg_dim).size(10.0).monospace(),
+                                    );
+
+                                    ui.separator();
+
+                                    ui.label(
+                                        egui::RichText::new("Markers")
+                                            .color(fg_dim).size(10.0).strong(),
+                                    );
+                                    ui.add_space(2.0);
+                                    if ui.button("Set A Here  ([)").clicked() {
+                                        pending_cmds.push(Cmd::SetMarkerA);
+                                        ui.close_menu();
+                                    }
+                                    if ui.button("Set B Here  (])").clicked() {
+                                        pending_cmds.push(Cmd::SetMarkerB);
+                                        ui.close_menu();
+                                    }
+                                    if ui.button("Clear Markers  (\\)").clicked() {
+                                        pending_cmds.push(Cmd::ClearMarkers);
+                                        ui.close_menu();
+                                    }
+
+                                    ui.separator();
+
+                                    ui.label(
+                                        egui::RichText::new("Files")
+                                            .color(fg_dim).size(10.0).strong(),
+                                    );
+                                    ui.add_space(2.0);
+                                    if ui.add_enabled(both_set, egui::Button::new("Export A-B Clip...")).clicked() {
+                                        pending_dialog = Some(crate::file_dialog::FileDialogKind::ExportVideo);
+                                        ui.close_menu();
+                                    }
+                                    if ui.add_enabled(marker_a.is_some() || marker_b.is_some(), egui::Button::new("Save Markers (.txt)...")).clicked() {
+                                        pending_dialog = Some(crate::file_dialog::FileDialogKind::SaveMarkers(MarkerExportFormat::Text));
+                                        ui.close_menu();
+                                    }
+                                    if ui.add_enabled(marker_a.is_some() || marker_b.is_some(), egui::Button::new("Save Markers (.json)...")).clicked() {
+                                        pending_dialog = Some(crate::file_dialog::FileDialogKind::SaveMarkers(MarkerExportFormat::Json));
+                                        ui.close_menu();
+                                    }
+                                    if ui.button("Load Markers...").clicked() {
+                                        pending_dialog = Some(crate::file_dialog::FileDialogKind::ImportMarkers);
+                                        ui.close_menu();
+                                    }
+                                },
+                            );
+                            if ab_resp.inner.is_some() {
                                 menu_open = true;
                             }
 
@@ -945,8 +1037,24 @@ impl OverlayApp {
                                         ))
                                         .color(fg_dim).size(10.0),
                                     );
+                                    ui.horizontal(|ui| {
+                                        // Pan moves the picture the way the
+                                        // arrow points, like dragging it.
+                                        const PAN_BUTTONS: [(&str, f32, f32); 4] = [
+                                            ("◀", -VIDEO_PAN_STEP, 0.0),
+                                            ("▶", VIDEO_PAN_STEP, 0.0),
+                                            ("▲", 0.0, -VIDEO_PAN_STEP),
+                                            ("▼", 0.0, VIDEO_PAN_STEP),
+                                        ];
+                                        ui.label(egui::RichText::new("Pan").color(fg_dim).size(11.0));
+                                        for (label, dx, dy) in PAN_BUTTONS {
+                                            if ui.button(label).clicked() {
+                                                pending_cmds.push(Cmd::AdjustVideoPan { dx, dy });
+                                            }
+                                        }
+                                    });
                                     ui.label(
-                                        egui::RichText::new("drag the video to pan")
+                                        egui::RichText::new("drag the video, or Ctrl+arrow keys")
                                             .color(fg_dim).size(10.0),
                                     );
                                 },
@@ -1711,7 +1819,7 @@ impl OverlayApp {
                 let cur_time = self
                     .state
                     .time_pos
-                    .map(|t| format_time(t))
+                    .map(format_time)
                     .unwrap_or_else(|| "00:00".to_string());
                 ui.label(
                     egui::RichText::new(cur_time)
@@ -1768,7 +1876,7 @@ impl OverlayApp {
                 let dur_str = self
                     .state
                     .duration
-                    .map(|t| format_time(t))
+                    .map(format_time)
                     .unwrap_or_else(|| "--:--".to_string());
                 ui.label(
                     egui::RichText::new(dur_str)
@@ -1795,23 +1903,23 @@ impl OverlayApp {
                 if play_resp.clicked() { self.send(Cmd::PlayPause); }
 
                 // Stop
-                let stop_resp = self.icon_button(ui, "btn_stop", btn_size, |p, r, c| icons::stop(p, r, c));
+                let stop_resp = self.icon_button(ui, "btn_stop", btn_size, icons::stop);
                 if stop_resp.clicked() { self.send(Cmd::Stop); }
 
                 // Previous (playlist)
-                let prev_resp = self.icon_button(ui, "btn_prev", btn_size, |p, r, c| icons::previous(p, r, c));
+                let prev_resp = self.icon_button(ui, "btn_prev", btn_size, icons::previous);
                 if prev_resp.clicked() { self.send(Cmd::PlaylistPrev); }
 
                 // Next (playlist)
-                let next_resp = self.icon_button(ui, "btn_next", btn_size, |p, r, c| icons::next(p, r, c));
+                let next_resp = self.icon_button(ui, "btn_next", btn_size, icons::next);
                 if next_resp.clicked() { self.send(Cmd::PlaylistNext); }
 
                 ui.add_space(6.0);
 
                 // Frame step back / forward
-                let fb_resp = self.icon_button(ui, "btn_frame_back", btn_size, |p, r, c| icons::frame_back(p, r, c));
+                let fb_resp = self.icon_button(ui, "btn_frame_back", btn_size, icons::frame_back);
                 if fb_resp.clicked() { self.send(Cmd::FrameBackStep); }
-                let ff_resp = self.icon_button(ui, "btn_frame_fwd", btn_size, |p, r, c| icons::frame_forward(p, r, c));
+                let ff_resp = self.icon_button(ui, "btn_frame_fwd", btn_size, icons::frame_forward);
                 if ff_resp.clicked() { self.send(Cmd::FrameStep); }
 
                 ui.add_space(6.0);
@@ -1822,7 +1930,11 @@ impl OverlayApp {
                     icons::shuffle(p, r, c, rand_active)
                 });
                 if rand_resp.clicked() { self.send(Cmd::SetRandomMode(self.state.random_mode.cycle())); }
-                rand_resp.on_hover_text(format!("Cycle Random Mode — {}", self.state.random_mode.label()));
+                rand_resp.on_hover_text(format!(
+                    "{} — click for {}",
+                    self.state.random_mode.label(),
+                    self.state.random_mode.cycle().name()
+                ));
 
                 // Queue sidebar toggle — shows the playlist panel for
                 // reordering / saving. Persistent (not auto-hidden).
@@ -1832,6 +1944,15 @@ impl OverlayApp {
                 });
                 if queue_resp.clicked() { self.queue_visible = !self.queue_visible; }
                 queue_resp.on_hover_text("Toggle Queue Sidebar — reorder & save the queue");
+
+                // Delete the playing file (asks first; moves it to the Trash
+                // and plays the next queue entry).
+                let can_delete = self.state.path.is_some();
+                let del_resp = ui.add_enabled_ui(can_delete, |ui| {
+                    self.icon_button(ui, "btn_delete", btn_size, icons::trash)
+                }).inner;
+                if del_resp.clicked() { self.request_delete_current(); }
+                del_resp.on_hover_text("Delete this file (Del): moves it to the Trash and plays the next one");
 
                 // Center: time display
                 ui.with_layout(Layout::centered_and_justified(egui::Direction::TopDown), |ui| {
@@ -1846,7 +1967,7 @@ impl OverlayApp {
 
                 // Right: volume + fullscreen
                 ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
-                    let fs_resp = self.icon_button(ui, "btn_fullscreen", btn_size, |p, r, c| icons::fullscreen(p, r, c));
+                    let fs_resp = self.icon_button(ui, "btn_fullscreen", btn_size, icons::fullscreen);
                     if fs_resp.clicked() { self.send(Cmd::ToggleFullscreen); }
                     if fs_resp.hovered() { self.note_user_activity(); }
                     ui.add_space(8.0);
@@ -1933,29 +2054,36 @@ impl OverlayApp {
                     let resp = self.text_button(ui, &format!("btn_speed_{p}"), btn_size, &label, active);
                     if resp.clicked() {
                         self.send(Cmd::SetSpeed(p));
-                        self.speed_drag = Some(p);
+                        self.state.speed = p;
                     }
                 }
 
-                // Fine-grained speed slider (0.25×–4×).
+                // Speed slider, 0.25×–25× on a log scale so 1× sits mid-way.
+                // Dragging previews locally and applies on release; a click
+                // applies at once; the mouse wheel over it steps.
                 let mut speed_val = self.speed_drag.unwrap_or(self.state.speed);
-                let slider = egui::Slider::new(&mut speed_val, 0.25..=4.0)
+                let slider = egui::Slider::new(&mut speed_val, SPEED_MIN..=SPEED_MAX)
+                    .logarithmic(true)
                     .show_value(false)
                     .fixed_decimals(2)
                     .clamping(egui::SliderClamping::Always);
-                let slider_resp = ui.add_sized(Vec2::new(110.0, 18.0), slider);
-                if slider_resp.drag_started() {
-                    self.speed_drag = Some(speed_val);
-                }
+                let slider_resp = ui.add_sized(Vec2::new(130.0, 18.0), slider)
+                    .on_hover_text("Playback speed, up to 25× (mouse wheel steps)");
                 if slider_resp.dragged() {
                     self.speed_drag = Some(speed_val);
+                } else if slider_resp.drag_stopped() || slider_resp.changed() {
+                    self.speed_drag = None;
+                    self.send(Cmd::SetSpeed(speed_val));
                 }
-                if slider_resp.drag_stopped() {
-                    if let Some(v) = self.speed_drag.take() {
-                        self.send(Cmd::SetSpeed(v));
+                if slider_resp.hovered() {
+                    self.note_user_activity();
+                    let notches = ui.input(|i| i.raw_scroll_delta.y);
+                    if notches != 0.0 {
+                        let next = speed_step(self.state.speed, notches > 0.0);
+                        self.state.speed = next;
+                        self.send(Cmd::SetSpeed(next));
                     }
                 }
-                if slider_resp.hovered() { self.note_user_activity(); }
 
                 // Current speed label.
                 ui.label(
@@ -2720,5 +2848,70 @@ mod export_name_tests {
         assert_eq!(ensure_video_extension("/tmp/out.mp4".into()), "/tmp/out.mp4");
         assert_eq!(ensure_video_extension("/tmp/out.MKV".into()), "/tmp/out.MKV");
         assert_eq!(ensure_video_extension("/tmp/out.webm".into()), "/tmp/out.webm");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Title strip helpers
+// ---------------------------------------------------------------------------
+
+/// Truncate a title to at most `max_chars` Unicode characters, appending an
+/// ellipsis when anything was cut. Operates on chars, never bytes — the old
+/// byte-slice truncation panicked on multi-byte UTF-8 titles (byte 77 of a
+/// CJK title is almost always mid-character).
+fn shorten_for_title_strip(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
+        return s.to_owned();
+    }
+    let mut out: String = s.chars().take(max_chars - 1).collect();
+    out.push('…');
+    out
+}
+
+/// Rough advance width in "narrow character" units: East Asian wide,
+/// fullwidth and emoji characters count double. The title strip only needs
+/// an approximation to size its background frame — egui lays the text out
+/// inside it regardless.
+fn display_columns(s: &str) -> f32 {
+    s.chars().map(|c| if is_wide_char(c) { 2.0 } else { 1.0 }).sum()
+}
+
+fn is_wide_char(c: char) -> bool {
+    matches!(c as u32,
+        0x1100..=0x115F          // Hangul Jamo
+        | 0x2E80..=0x303E        // CJK radicals, Kangxi, kana, CJK punctuation
+        | 0x3041..=0x33FF        // Hiragana .. CJK compatibility
+        | 0x3400..=0x4DBF        // CJK extension A
+        | 0x4E00..=0xA4CF        // CJK unified .. Yi
+        | 0xAC00..=0xD7A3        // Hangul syllables
+        | 0xF900..=0xFAFF        // CJK compatibility ideographs
+        | 0xFE30..=0xFE6F        // CJK compatibility forms
+        | 0xFF00..=0xFF60        // fullwidth forms
+        | 0xFFE0..=0xFFE6
+        | 0x1F300..=0x1FAFF      // emoji (rough)
+    )
+}
+
+#[cfg(test)]
+mod title_strip_tests {
+    use super::{display_columns, shorten_for_title_strip};
+
+    #[test]
+    fn truncation_is_char_safe() {
+        // 100 CJK chars = 300 bytes; byte-slicing at 77 would panic here.
+        let long: String = "字".repeat(100);
+        let short = shorten_for_title_strip(&long, 78);
+        assert_eq!(short.chars().count(), 78);
+        assert!(short.ends_with('…'));
+
+        let ascii = "a".repeat(10);
+        assert_eq!(shorten_for_title_strip(&ascii, 78), ascii);
+    }
+
+    #[test]
+    fn wide_chars_count_double() {
+        assert_eq!(display_columns("abcd"), 4.0);
+        assert_eq!(display_columns("映画"), 4.0);
+        assert_eq!(display_columns("a字b"), 4.0);
     }
 }
